@@ -19,6 +19,8 @@ priv const STREAM_IDLE_NS: u64 = 5_000_000_000u64
 priv const FORGET_NS: u64 = 60_000_000_000u64
 priv const PROBE_NS: u64 = 120_000_000u64
 priv const MOST_WALLS: u32 = 4u32
+// Degrees each voice spans, so that someone to the side is not heard in one ear only.
+priv const WIDTH: f32 = 120.0f32
 
 /// Someone who has spoken recently.
 pub struct Speaker {
@@ -176,6 +178,7 @@ priv fn Ears.open_stream(mut ears: Ears, at: u64) needs { marrow.Audio } {
         got = marrow.Audio.stream_open()
     }
     ears.speakers[at].stream = got
+    if got != 0u32 { let _: bool = marrow.Audio.stream_spread(got, WIDTH) }
 }
 
 /// Takes one relayed voice message.

@@ -4,7 +4,7 @@ namespace earshot
 // Blocks per dot of the sign: the size of the letters on a name tag.
 priv const DOT: f32 = 0.025f32
 // Height of the middle of the sign above the feet: clear of the name tag.
-priv const SIGN_HEIGHT: f64 = 2.72f64
+priv const SIGN_HEIGHT: f64 = 2.56f64
 priv const SIGN_BACK: u32 = 0x40000000u32
 
 /// Corners and triangles for `marrow.Gpu.vfx_draw`.
