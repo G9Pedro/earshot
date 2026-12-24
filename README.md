@@ -14,7 +14,7 @@ Hear the players around you. Proximity voice chat for [Marrow](https://github.co
 
 ## Install
 
-Earshot needs a build of Marrow newer than 0.3.5. It uses `Audio.stream_spread`, which is waiting in [MarrowMC/marrow#270](https://github.com/MarrowMC/marrow/pull/270).
+Earshot needs Marrow built from `main`, or the first release after 0.3.5.
 
 From this folder, with `MARROW_SDK` set to your Marrow checkout:
 
