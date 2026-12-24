@@ -14,12 +14,12 @@ Hear the players around you. Proximity voice chat for [Marrow](https://github.co
 
 ## Install
 
-Earshot needs Marrow built from `main`, or the first release after 0.3.5.
+Earshot needs [Marrow 0.3.6](https://github.com/MarrowMC/marrow/releases) or newer.
 
-From this folder, with `MARROW_SDK` set to your Marrow checkout:
+To build it, unpack `marrow-sdk` from the same release, then run this in the Earshot folder:
 
 ```sh
-marrow fuse --compile . --mc 26.4.1 -o earshot.clot
+marrow fuse --compile . --mc 26.4.1 --sdk ../marrow-sdk -o earshot.clot
 ```
 
 Every player and the server need the same `earshot.clot`. On a dedicated server:
@@ -77,7 +77,7 @@ Measured with a real server and two real clients on one machine, at about 30 fps
 ## Work on it
 
 ```sh
-marrow test . --sdk ../marrow
+marrow test . --sdk ../marrow-sdk
 ```
 
 The codec's own tests need `murmur` inside a Blood workspace: `blood test murmur`.
