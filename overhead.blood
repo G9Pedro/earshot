@@ -1,0 +1,84 @@
+/// The speaker sign over the head of whoever is talking.
+namespace earshot
+
+// Blocks per dot of the sign: the size of the letters on a name tag.
+priv const DOT: f32 = 0.025f32
+// Height of the middle of the sign above the feet: clear of the name tag.
+priv const SIGN_HEIGHT: f64 = 2.72f64
+priv const SIGN_BACK: u32 = 0x40000000u32
+
+/// Corners and triangles for `marrow.Gpu.vfx_draw`.
+pub struct Signs {
+    /// Packed 24-byte corners: position from the camera, texture position, color.
+    pub corners: Vec<u8>
+    /// Three corners for each triangle.
+    pub indices: Vec<u32>
+}
+
+/// Nothing to draw.
+pub fn Signs.new() -> Signs { Signs { corners: Vec.new<u8>(), indices: Vec.new<u32>() } }
+
+priv fn Signs.word(mut s: Signs, v: u32) {
+    for i in 0u32..4u32 { s.corners.push(((v >> (i * 8u32)) & 0xFFu32).to_u8()) }
+}
+
+/// Adds the rectangle from (`x0`, `y0`) to (`x1`, `y1`), in dots from the middle of a sign at `mid`.
+/// `abgr` has red in its lowest byte.
+priv fn Signs.quad(mut s: Signs, mid: [f32; 3], right: [f32; 3], up: [f32; 3], x0: f32, y0: f32, x1: f32, y1: f32, abgr: u32) {
+    let first: u32 = (s.corners.len() / 24u64).to_u32()
+    let xs: [f32; 4] = [x0, x1, x1, x0]
+    let ys: [f32; 4] = [y0, y0, y1, y1]
+    for c in 0u64..4u64 {
+        for axis in 0u64..3u64 { s.word((mid[axis] + (right[axis] * xs[c] + up[axis] * ys[c]) * DOT).to_bits()) }
+        s.word(0u32)
+        s.word(0u32)
+        s.word(abgr)
+    }
+    let order: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    for i in order { s.indices.push(first + i) }
+}
+
+/// Adds the sign of someone standing at `feet`. Its waves follow `level`, 0 to 1.
+pub fn Signs.add(mut s: Signs, cam: marrow.CameraPose, feet: marrow.Vec3d, level: f32, loudness: Loudness) {
+    let yaw: f32 = cam.yaw * std.f32.PI / 180.0f32
+    let pitch: f32 = cam.pitch * std.f32.PI / 180.0f32
+    let mid: [f32; 3] = [(feet.x - cam.x).to_f32(), (feet.y + SIGN_HEIGHT - cam.y).to_f32(), (feet.z - cam.z).to_f32()]
+    let right: [f32; 3] = [0.0f32 - yaw.cos(), 0.0f32, 0.0f32 - yaw.sin()]
+    let up: [f32; 3] = [0.0f32 - yaw.sin() * pitch.sin(), pitch.cos(), yaw.cos() * pitch.sin()]
+    s.quad(mid, right, up, -5.5f32, -5.5f32, 5.5f32, 5.5f32, SIGN_BACK)
+    let ink: u32 = match loudness { .Whisper => 0xFFA0A0A0u32, .Normal => 0xFFFFFFFFu32, .Shout => 0xFF00AAFFu32 }
+    // The cone is always there; the inner and outer wave need sound.
+    let columns: u32 = if level > 0.55f32 { 9u32 } else if level > 0.2f32 { 7u32 } else { 5u32 }
+    for row in 0u64..EAR_ART.len() {
+        let col: u32 = 0u32
+        while col < columns {
+            let len: u32 = 0u32
+            while col + len < columns && ((EAR_ART[row].to_u32() >> (8u32 - col - len)) & 1u32) != 0u32 { len += 1u32 }
+            if len > 0u32 {
+                let top: f32 = 5.5f32 - row.to_f32()
+                let left: f32 = col.to_f32() - 4.5f32
+                s.quad(mid, right, up, left, top - 1.0f32, left + len.to_f32(), top, ink)
+            }
+            col += len + 1u32
+        }
+    }
+}
+
+/// Draws a sign over everyone who can be heard talking right now.
+pub fn Client.draw_signs(c: Client) needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
+    if c.link != .Up || !c.settings.names || c.settings.deafened { return }
+    let hidden: str = marrow.Core.cfg_get_str("hud.hidden", "")
+    if hidden == "1" || hidden == "true" { return }
+    let signs: Signs = Signs.new()
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    for i in 0u64..c.ears.speakers.len() {
+        if !c.ears.speakers[i].talking || c.ears.speakers[i].near < 0.005f32 { continue }
+        // Only for players the game itself shows.
+        if marrow.WorldRead.player_pose(c.ears.speakers[i].id) is .None { continue }
+        let mouth: marrow.Vec3d = c.ears.speakers[i].pos
+        signs.add(cam, marrow.Vec3d { x: mouth.x, y: mouth.y - MOUTH, z: mouth.z }, c.ears.speakers[i].level, c.ears.speakers[i].loudness)
+    }
+    if signs.indices.len() > 0u64 {
+        let _: bool = marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, 0u32, signs.corners.view_of(), signs.indices.view_of())
+    }
+}

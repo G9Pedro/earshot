@@ -530,3 +530,26 @@ test "names people can read" {
     assert short_device("OpenAL Soft on Headset") == "Headset"
     assert short_device("OpenAL Soft on 0123456789012345678901234567890123456789") == "0123456789012345678901234567890123..."
 }
+
+test "the sign over a head faces the camera and grows waves with the voice" {
+    let cam: marrow.CameraPose = marrow.camera_pose_empty()
+    cam.y = 1.62f64
+    let ahead: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 5.0f64 }
+    let quiet: Signs = Signs.new()
+    quiet.add(cam, ahead, 0.0f32, .Normal)
+    let loud: Signs = Signs.new()
+    loud.add(cam, ahead, 1.0f32, .Normal)
+    assert quiet.indices.len() > 6u64 && loud.indices.len() > quiet.indices.len()
+    assert quiet.corners.len() * 6u64 == quiet.indices.len() * 4u64 * 24u64
+    // Looking along +Z, the whole sign lies in one plane and starts at its lower left: +X.
+    let first: u32 = 0u32
+    for i in 0u64..4u64 { first |= quiet.corners[i].to_u32() << (i * 8u64).to_u32() }
+    assert std.f32.from_bits(first) > 0.1f32
+    let at: u64 = 8u64
+    while at < loud.corners.len() {
+        let z: u32 = 0u32
+        for i in 0u64..4u64 { z |= loud.corners[at + i].to_u32() << (i * 8u64).to_u32() }
+        assert (std.f32.from_bits(z) - 5.0f32).abs() < 0.001f32
+        at += 24u64
+    }
+}

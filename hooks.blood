@@ -202,3 +202,11 @@ pub fn on_hud_2d() needs { marrow.Audio, marrow.Core, marrow.Input, marrow.Mic, 
     if lease.value.client.len() > 0u64 { lease.value.client[0u64].draw() }
     marrow.state_release<State>(move lease)
 }
+
+/// Draws the signs over people's heads.
+pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
+    let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return 0u32 }
+    if lease.value.client.len() > 0u64 { lease.value.client[0u64].draw_signs() }
+    marrow.state_release<State>(move lease)
+    0u32
+}
