@@ -1,0 +1,6 @@
+/// `murmur`: a self-contained voice codec for proximity chat, with a microphone chain and a wall muffle.
+Package {
+    name: "murmur"
+    caps: []
+    deps: []
+}

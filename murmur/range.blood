@@ -1,0 +1,165 @@
+/// Binary adaptive range coder: 32-bit range, carries resolved before a byte is written, and a
+/// decoder that reads zeros past the end so no input length can make it trap.
+namespace murmur
+
+/// Encoder registers. Copy, so rate control can snapshot them and try again from the same point.
+@derive(Copy)
+priv struct RangeEnc {
+    priv low: u64
+    priv range: u64
+    priv cache: u64
+    // Bytes of 0xFF held back because a later carry could still ripple through them.
+    priv pending: u64
+    // Whether `cache` holds a real byte yet.
+    priv primed: bool
+    priv shifts: u64
+    priv at: u64
+    priv over: bool
+}
+
+/// Decoder registers. `at` counts bytes taken, including imaginary zeros past the end.
+@derive(Copy)
+priv struct RangeDec {
+    priv code: u64
+    priv range: u64
+    priv at: u64
+}
+
+priv const RANGE_TOP: u64 = 0xFFFFFFFFu64
+priv const RANGE_LOW: u64 = 0x1000000u64
+priv const PROB_ONE: u32 = 32768u32
+
+/// A fresh encoder that will write from `at`.
+priv fn range_enc_new(at: u64) -> RangeEnc {
+    RangeEnc { low: 0, range: RANGE_TOP, cache: 0, pending: 0, primed: false, shifts: 0, at, over: false }
+}
+
+@inline
+priv fn range_put(mut r: RangeEnc, mut out: [u8], b: u64) {
+    if r.at < out.len() {
+        out[r.at] = b.to_u8()
+        r.at += 1
+    } else {
+        r.over = true
+    }
+}
+
+priv fn range_shift(mut r: RangeEnc, mut out: [u8]) {
+    if r.low < 0xFF000000 || r.low > RANGE_TOP {
+        let carry = r.low >> 32
+        if r.primed { range_put(mut r, mut out, (r.cache + carry) & 255) }
+        r.primed = true
+        while r.pending > 0 {
+            range_put(mut r, mut out, (255 + carry) & 255)
+            r.pending -= 1
+        }
+        r.cache = (r.low >> 24) & 255
+    } else {
+        r.pending += 1
+    }
+    r.shifts += 1
+    r.low = (r.low & 0xFFFFFF) << 8
+}
+
+/// Code one bit whose probability of being zero is `p / 32768`.
+@inline
+priv fn range_enc_bit(mut r: RangeEnc, mut out: [u8], p: u32, bit: bool) {
+    let bound = (r.range >> 15) * p.to_u64()
+    if bit {
+        r.low += bound
+        r.range -= bound
+    } else {
+        r.range = bound
+    }
+    while r.range < RANGE_LOW {
+        r.range = r.range << 8
+        range_shift(mut r, mut out)
+    }
+}
+
+/// Code the low `n` bits of `v` (at most 16) with no model.
+priv fn range_enc_raw(mut r: RangeEnc, mut out: [u8], v: u64, n: u64) {
+    r.range = r.range >> n
+    r.low += (v & ((1u64 << n) - 1)) * r.range
+    while r.range < RANGE_LOW {
+        r.range = r.range << 8
+        range_shift(mut r, mut out)
+    }
+}
+
+/// Finish with as few bytes as the final interval allows and return the end position.
+priv fn range_enc_finish(mut r: RangeEnc, mut out: [u8], start: u64) -> u64 {
+    let k: u64 = 32
+    let v: u64 = 0
+    // The roundest value inside [low, low + range) has the most droppable zero bytes.
+    loop {
+        let mask = (1u64 << k) - 1
+        v = (r.low + mask) & ~mask
+        if v < r.low + r.range || k == 0 { break }
+        k -= 1
+    }
+    let floor = start + r.shifts
+    r.low = v
+    for _ in 0..5 { range_shift(mut r, mut out) }
+    let end = r.at
+    // Never drop below what the decoder has really consumed, so truncation stays detectable.
+    while end > floor && end > start && out[end - 1] == 0 { end -= 1 }
+    end
+}
+
+/// Start decoding `src` at byte `at`.
+priv fn range_dec_new(src: [u8], at: u64) -> RangeDec {
+    let d = RangeDec { code: 0, range: RANGE_TOP, at }
+    for _ in 0..4 { d.code = (d.code << 8) | range_next(mut d, src) }
+    d
+}
+
+@inline
+priv fn range_next(mut d: RangeDec, src: [u8]) -> u64 {
+    let b: u64 = if d.at < src.len() { src[d.at].to_u64() } else { 0 }
+    d.at += 1
+    b
+}
+
+/// Decode one bit whose probability of being zero is `p / 32768`.
+@inline
+priv fn range_dec_bit(mut d: RangeDec, src: [u8], p: u32) -> bool {
+    let bound = (d.range >> 15) * p.to_u64()
+    let bit = d.code >= bound
+    if bit {
+        d.code -= bound
+        d.range -= bound
+    } else {
+        d.range = bound
+    }
+    while d.range < RANGE_LOW {
+        d.range = d.range << 8
+        d.code = (d.code << 8) | range_next(mut d, src)
+    }
+    bit
+}
+
+/// Decode `n` unmodelled bits (at most 16).
+priv fn range_dec_raw(mut d: RangeDec, src: [u8], n: u64) -> u64 {
+    d.range = d.range >> n
+    let top = (1u64 << n) - 1
+    // Corrupt input can sit past the last slot, so clamp instead of trusting it.
+    let v = std.num.min(d.code / d.range, top)
+    d.code -= v * d.range
+    while d.range < RANGE_LOW {
+        d.range = d.range << 8
+        d.code = ((d.code << 8) | range_next(mut d, src)) & 0xFFFFFFFFFF
+    }
+    v
+}
+
+/// Whether the decoder ended where a real encoder would have: no unread tail, no missing bytes.
+priv fn range_dec_ok(d: RangeDec, src: [u8]) -> bool {
+    d.at >= src.len() && d.at <= src.len() + 4
+}
+
+/// Move a probability toward the bit just seen.
+@inline
+priv fn prob_step(p: u32, bit: bool, rate: u32) -> u32 {
+    if bit { p - (p >> rate) } else { p + ((PROB_ONE - p) >> rate) }
+}

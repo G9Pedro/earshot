@@ -1,0 +1,51 @@
+namespace murmur
+
+test "speech-like sound at 88 bytes beats 64 kbps ADPCM" {
+    let pcm = talk(96, 118.0)
+    let ours = trip(pcm, 88, true)
+    let theirs = adpcm_trip(pcm)
+    let snr = segmental_snr(pcm, ours.sound)
+    let their_snr = segmental_snr(pcm, theirs)
+    let gaps = band_errors(pcm, ours.sound)
+    let their_gaps = band_errors(pcm, theirs)
+    let kbps = ours.bytes.to_f32() * 8.0 * 48.0 / (96.0 * 1024.0)
+    let _ = dbg("murmur ${kbps} kbps, segmental snr ${snr} dB, band error ${mean(gaps)} dB")
+    let _ = dbg("adpcm 64 kbps, segmental snr ${their_snr} dB, band error ${mean(their_gaps)} dB")
+    for b in 0..LONG_BANDS { let _ = dbg("band from ${LONG_EDGE[b] * 375 / 16} Hz: murmur ${gaps[b]} dB, adpcm ${their_gaps[b]} dB") }
+    assert kbps <= 33.0
+    assert snr > 12.0
+    assert mean(gaps) < 3.0
+    assert mean(gaps) < mean(their_gaps)
+}
+
+/// Level in dBFS of the error in the 12 ms before a burst.
+priv fn pre_echo(allow_short: bool, at: u64) -> f32 {
+    let pcm = static_noise(12, 12.0)
+    let seed: u32 = 5
+    let loud: f32 = 15000.0
+    for i in at..at + 2000 {
+        pcm[i] = to_pcm(noise(mut seed) * loud)
+        loud = loud * 0.997
+    }
+    let got = trip(pcm, 88, allow_short)
+    let error: f32 = 0.0
+    for i in at - 600..at - 24 {
+        let e = got.sound[i].to_f32() - pcm[i].to_f32()
+        error += e * e
+    }
+    level_db((error / 576.0).sqrt())
+}
+
+test "short blocks earn their place on a plosive" {
+    let total: f32 = 0.0
+    for i in 0..16u64 {
+        let offset = i * 64
+        let with_short = pre_echo(true, 6 * FRAME + offset)
+        let without = pre_echo(false, 6 * FRAME + offset)
+        let _ = dbg("burst at sample ${offset}: pre-echo ${with_short} dBFS with short blocks, ${without} dBFS without")
+        total += without - with_short
+        assert with_short < without + 1.0
+        if offset >= 320 && offset <= 768 { assert with_short < without - 5.0 }
+    }
+    assert total / 16.0 > 4.0
+}

@@ -1,0 +1,255 @@
+/// Test signals and meters: a small formant talker, a few hostile shapes, and the numbers the
+/// quality tests compare.
+namespace murmur
+
+/// A resonance with a gliding centre, the building block of the talker's mouth.
+@derive(Copy)
+priv struct Formant {
+    priv a: f32
+    priv b: f32
+    priv y1: f32
+    priv y2: f32
+}
+
+priv fn formant_new() -> Formant { Formant { a: 0.0, b: 0.0, y1: 0.0, y2: 0.0 } }
+
+priv fn formant_tune(mut f: Formant, hz: f32, width: f32) {
+    let r = (-std.f32.PI * width / 48000.0).exp()
+    f.a = 2.0 * r * (std.f32.TAU * hz / 48000.0).cos()
+    f.b = r * r
+}
+
+priv fn formant_run(mut f: Formant, x: f32) -> f32 {
+    let y = x * (1.0 - f.a + f.b) + f.a * f.y1 - f.b * f.y2
+    f.y2 = f.y1
+    f.y1 = y
+    y
+}
+
+// First three formants of a, i, u, e, o.
+priv const VOWELS: [[f32; 3]; 5] = [[730.0, 1090.0, 2440.0], [270.0, 2290.0, 3010.0], [300.0, 870.0, 2240.0], [530.0, 1840.0, 2480.0], [570.0, 840.0, 2410.0]]
+
+/// Speech-like sound: glottal pulses through gliding formants, hiss for fricatives, and stops that
+/// open with a burst, in eighth-of-a-second pieces.
+priv fn talk(frames: u64, voice: f32) -> Vec<i16> {
+    let n = frames * FRAME
+    let out = Vec.with_capacity<i16>(n)
+    let mouth: [Formant; 3] = [formant_new(), formant_new(), formant_new()]
+    let hiss = formant_new()
+    let seed: u32 = 77
+    let phase: f32 = 0.0
+    let glottis: f32 = 0.0
+    let loud: f32 = 0.0
+    let air: f32 = 0.0
+    for t in 0..n {
+        let piece = t / 6000
+        let into = t % 6000
+        let kind = piece % 8
+        if t % 64 == 0 {
+            let from = VOWELS[(piece * 3) % 5]
+            let to = VOWELS[(piece * 3 + 1) % 5]
+            let x = into.to_f32() / 6000.0
+            for i in 0..3u64 { formant_tune(mut mouth[i], from[i] + (to[i] - from[i]) * x, 60.0 + 50.0 * i.to_f32()) }
+            formant_tune(mut hiss, if kind == 2 { 6500.0 } else { 3800.0 }, 2500.0)
+        }
+        // Pieces 2 and 6 hiss, piece 4 is a closure ending in a burst, the rest are vowels.
+        let voiced = kind != 2 && kind != 4 && kind != 6
+        loud += (if voiced { 1.0f32 } else { 0.0f32 } - loud) * 0.004
+        let hold: f32 = if kind == 2 || kind == 6 { 0.25 } else if kind == 5 && into < 400 { 1.2 } else { 0.0 }
+        air += (hold - air) * if hold > air { 0.02f32 } else { 0.004f32 }
+        if kind == 5 && into == 0 { air = 1.2 }
+        phase += voice * (1.0 + 0.15 * (t.to_f32() / 21000.0).sin()) / 48000.0
+        let pulse: f32 = 0.0
+        if phase >= 1.0 {
+            phase -= 1.0
+            pulse = 1.0
+        }
+        glottis = glottis * 0.97 + pulse
+        let source = (glottis - 0.2) * loud + 0.01 * noise(mut seed)
+        let v = formant_run(mut mouth[0], source) + 0.5 * formant_run(mut mouth[1], source) + 0.25 * formant_run(mut mouth[2], source)
+        let h = formant_run(mut hiss, noise(mut seed)) * air
+        out.push(to_pcm(9000.0 * v + 9000.0 * h))
+    }
+    out
+}
+
+/// Uniform white noise with peaks at `peak`.
+priv fn static_noise(frames: u64, peak: f32) -> Vec<i16> {
+    let seed: u32 = 4242
+    let v = Vec.with_capacity<i16>(frames * FRAME)
+    for _ in 0..frames * FRAME { v.push(to_pcm(noise(mut seed) * peak)) }
+    v
+}
+
+/// A steady sine.
+priv fn sine(frames: u64, hz: f64, peak: f64) -> Vec<i16> {
+    let v = Vec.with_capacity<i16>(frames * FRAME)
+    for i in 0..frames * FRAME {
+        v.push(to_pcm(((std.f64.TAU * hz * i.to_f64() / 48000.0).sin() * peak).to_f32()))
+    }
+    v
+}
+
+/// Zero for `n` samples.
+priv fn hush(n: u64) -> Vec<i16> { filled(n, 0i16) }
+
+/// Everything one trip through the codec produced, lined back up with its input.
+priv struct Trip {
+    priv sound: Vec<i16>
+    priv packets: Vec<Vec<u8>>
+    priv bytes: u64
+}
+
+/// Encode and decode `pcm`. The decoder runs a lap behind, so the result is shifted back by it.
+priv fn trip(pcm: Vec<i16>, budget: u64, allow_short: bool) -> Trip {
+    let enc = Encoder.new()
+    let packets: Vec<Vec<u8>> = []
+    let bytes: u64 = 0
+    let room = filled(MAX_PACKET, 0u8)
+    for f in 0..pcm.len() / FRAME {
+        let n = encode_frame(mut enc, pcm.view_of()[f * FRAME..(f + 1) * FRAME], budget, allow_short, mut room)
+        assert n > 0 && n <= budget
+        packets.push(room.slice(0, n))
+        bytes += n
+    }
+    let sound = play(packets)
+    Trip { sound: sound.slice(OVERLAP, sound.len()), packets, bytes }
+}
+
+/// Decode packets in order; an empty one counts as lost.
+priv fn play(packets: Vec<Vec<u8>>) -> Vec<i16> {
+    let dec = Decoder.new()
+    let sound = Vec.with_capacity<i16>(packets.len() * FRAME)
+    let out = hush(FRAME)
+    for p in packets {
+        if p.len() == 0 {
+            dec.conceal(mut out)
+        } else {
+            assert dec.decode(p, mut out)
+        }
+        for x in out { sound.push(x) }
+    }
+    sound
+}
+
+/// Mean of per-frame signal-to-noise ratios over frames that are not silence, each held to -10..35 dB.
+priv fn segmental_snr(want: Vec<i16>, got: Vec<i16>) -> f32 {
+    let total: f32 = 0.0
+    let count: f32 = 0.0
+    for f in 0..got.len() / FRAME {
+        let power: f32 = 0.0
+        let error: f32 = 0.0
+        for i in f * FRAME..(f + 1) * FRAME {
+            let a = want[i].to_f32()
+            let e = got[i].to_f32() - a
+            power += a * a
+            error += e * e
+        }
+        if power < 10000.0 * FRAME.to_f32() { continue }
+        total += tame(10.0 * (power / (error + 1.0)).log10(), -10.0, 35.0)
+        count += 1.0
+    }
+    total / count
+}
+
+/// Mean absolute level error in dB for every long band, over frames that are not silence.
+priv fn band_errors(want: Vec<i16>, got: Vec<i16>) -> Vec<f32> {
+    let lap = lap_new()
+    let sums = zeros(LONG_BANDS)
+    let line = zeros(LINE)
+    let a = zeros(FRAME)
+    let b = zeros(FRAME)
+    let count: f32 = 0.0
+    for f in 0..got.len() / FRAME - 1 {
+        let at = f * FRAME
+        for i in 0..LINE { line[i] = want[at + i].to_f32() }
+        lap_forward(mut lap, line, false, mut a)
+        for i in 0..LINE { line[i] = got[at + i].to_f32() }
+        lap_forward(mut lap, line, false, mut b)
+        let loud: f32 = 0.0
+        for x in a { loud += x * x }
+        if loud < 10000.0 * FRAME.to_f32() { continue }
+        count += 1.0
+        for i in 0..LONG_BANDS {
+            let p: f32 = 1.0
+            let q: f32 = 1.0
+            for k in LONG_EDGE[i]..LONG_EDGE[i + 1] {
+                p += a[k] * a[k]
+                q += b[k] * b[k]
+            }
+            sums[i] += (10.0 * (p / q).log10()).abs()
+        }
+    }
+    for x in mut sums { x = x / count }
+    sums
+}
+
+priv fn mean(v: Vec<f32>) -> f32 {
+    let s: f32 = 0.0
+    for x in v { s += x }
+    s / v.len().to_f32()
+}
+
+/// Root mean square of `v[from..to]`.
+priv fn rms(v: Vec<i16>, from: u64, to: u64) -> f32 {
+    let s: f32 = 0.0
+    for i in from..to { s += v[i].to_f32() * v[i].to_f32() }
+    (s / (to - from).to_f32()).sqrt()
+}
+
+/// Largest step between neighbouring samples, over everything or only across packet edges.
+priv fn worst_jump(v: Vec<i16>, edges_only: bool) -> i32 {
+    let worst: i32 = 0
+    for i in 1..v.len() {
+        if edges_only && i % FRAME != 0 { continue }
+        worst = std.num.max(worst, (v[i].to_i32() - v[i - 1].to_i32()).abs())
+    }
+    worst
+}
+
+priv const IMA_STEP: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173,
+    190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
+    18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+priv const IMA_MOVE: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8]
+
+/// The yardstick: IMA ADPCM at 16 kHz, 64 kbps, with a 95-tap windowed-sinc filter on both sides.
+priv fn adpcm_trip(pcm: Vec<i16>) -> Vec<i16> {
+    let taps = Vec.with_capacity<f32>(95)
+    for i in 0..95u64 {
+        let x = i.to_f32() - 47.0
+        let window = 0.5 + 0.5 * (std.f32.PI * x / 48.0).cos()
+        let ideal: f32 = if x == 0.0 { 0.3125 } else { (std.f32.PI * 0.3125 * x).sin() / (std.f32.PI * x) }
+        taps.push(ideal * window)
+    }
+    let n = pcm.len()
+    let spread = zeros(n)
+    let guess: i32 = 0
+    let index: i32 = 0
+    for t in 0..n / 3 {
+        let sum: f32 = 0.0
+        for i in 0..95u64 {
+            let at = t * 3 + i
+            if at >= 47 && at - 47 < n { sum += taps[i] * pcm[at - 47].to_f32() }
+        }
+        let step = IMA_STEP[index.to_u64()]
+        let d = to_pcm(sum).to_i32() - guess
+        let code = std.num.min(7, d.abs() * 4 / step)
+        let change = step * (2 * code + 1) / 8
+        guess = std.num.clamp(if d < 0 { guess - change } else { guess + change }, -32768, 32767)
+        index = std.num.clamp(index + IMA_MOVE[code.to_u64()], 0, 88)
+        spread[t * 3] = guess.to_f32() * 3.0
+    }
+    let out = Vec.with_capacity<i16>(n)
+    for t in 0..n {
+        let sum: f32 = 0.0
+        for i in 0..95u64 {
+            let at = t + i
+            if at >= 47 && at - 47 < n { sum += taps[i] * spread[at - 47] }
+        }
+        out.push(to_pcm(sum))
+    }
+    out
+}

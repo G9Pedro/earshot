@@ -1,0 +1,383 @@
+/// What the player sees: a microphone in the corner, the names of whoever is talking, and the
+/// settings screen.
+namespace earshot
+
+/// Id of the settings screen.
+pub const SCREEN_ID: u16 = 0x6561u16
+
+priv const PANEL_W: f32 = 248.0f32
+priv const PANEL_H: f32 = 200.0f32
+priv const TAB_H: f32 = 22.0f32
+priv const PAD: f32 = 8.0f32
+priv const ROW: f32 = 24.0f32
+priv const ROW_H: f32 = 20.0f32
+priv const LOUD_NOTE_NS: u64 = 2_000_000_000u64
+
+priv const WHITE: u32 = 0xFFFFFFFFu32
+priv const GREY: u32 = 0xA0A0A0FFu32
+priv const GREEN: u32 = 0x55FF55FFu32
+priv const RED: u32 = 0xFF5555FFu32
+priv const GOLD: u32 = 0xFFAA00FFu32
+priv const SHADOW: u32 = 0x3F3F3FFFu32
+priv const PLATE: u32 = 0x00000070u32
+
+/// State of the settings screen.
+pub struct Panel {
+    /// Whether it is on screen.
+    pub open: bool
+    /// Stream that plays the player's own voice back, `0` when off.
+    pub echo: u32
+    /// When the loudness last changed, so its name shows for a moment.
+    pub loud_ns: u64
+    priv tab: u32
+    // Which key waits for a press, or `KEY_COUNT` for none.
+    priv binding: u64
+    priv devices: Vec<str>
+}
+
+/// A closed screen.
+pub fn Panel.new() -> Panel {
+    Panel { open: false, echo: 0u32, loud_ns: 0u64, tab: 0u32, binding: KEY_COUNT, devices: Vec.new<str>() }
+}
+
+/// Ends the playback of the player's own voice and forgets a half-finished key change.
+pub fn Panel.close(mut p: Panel) needs { marrow.Audio } {
+    if p.echo != 0u32 { marrow.Audio.stream_close(p.echo) }
+    p.echo = 0u32
+    p.open = false
+    p.binding = KEY_COUNT
+}
+
+priv const MIC_ART: [u16; 11] = [
+    0b000111000u16, 0b000111000u16, 0b000111000u16, 0b010111010u16, 0b010111010u16, 0b010111010u16,
+    0b010111010u16, 0b001000100u16, 0b000111000u16, 0b000010000u16, 0b000111000u16,
+]
+priv const EAR_ART: [u16; 11] = [
+    0b000000000u16, 0b000010000u16, 0b000110010u16, 0b111110001u16, 0b111110101u16, 0b111110101u16,
+    0b111110101u16, 0b111110001u16, 0b000110010u16, 0b000010000u16, 0b000000000u16,
+]
+
+priv fn fill(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(r, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT, rgba0: rgba, rgba1: 0u32, radius_px: 0u8, border_half_px: 0u8,
+        uv: (0u16, 0u16, 0u16, 0u16), aux: (0u8, 0u8, 0u8, 0u8), flags: 0u8,
+    })
+}
+
+priv fn stamp(art: [u16], x: f32, y: f32, rgba: u32) needs { marrow.Ui } {
+    for row in 0u64..art.len() {
+        let col: u32 = 0u32
+        while col < 9u32 {
+            let len: u32 = 0u32
+            while col + len < 9u32 && ((art[row].to_u32() >> (8u32 - col - len)) & 1u32) != 0u32 { len += 1u32 }
+            if len > 0u32 { fill(marrow.rect(x + col.to_f32(), y + row.to_f32(), len.to_f32(), 1.0f32), rgba) }
+            col += len + 1u32
+        }
+    }
+}
+
+priv fn icon(art: [u16], x: f32, y: f32, rgba: u32, crossed: bool) needs { marrow.Ui } {
+    stamp(art, x + 1.0f32, y + 1.0f32, SHADOW)
+    stamp(art, x, y, rgba)
+    if crossed {
+        for i in 0u32..11u32 {
+            let d: f32 = i.to_f32()
+            fill(marrow.rect(x - 1.0f32 + d, y + d, 2.0f32, 1.0f32), RED)
+        }
+    }
+}
+
+priv fn words(id: str, text: str, x: f32, y: f32, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.glyph_run(id, text, x, y, 0u8, 1.0f32, rgba, marrow.GLYPH_FLAG_SHADOW)
+}
+
+/// Name of a loudness, for people.
+pub fn Loudness.label(l: Loudness) -> str {
+    match l { .Whisper => "Whisper", .Normal => "Normal", .Shout => "Shout" }
+}
+
+/// Name printed on a key, or its number when it has none.
+pub fn key_label(code: u32) -> str {
+    if code == 0u32 { return "Not set" }
+    if (code >= 48u32 && code <= 57u32) || (code >= 65u32 && code <= 90u32) {
+        let one: [u8; 1] = [code.to_u8()]
+        return std.text.from_utf8_lossy(one)
+    }
+    if code >= 290u32 && code <= 314u32 {
+        let n: u32 = code - 289u32
+        return "F${n}"
+    }
+    if code >= 320u32 && code <= 329u32 {
+        let n: u32 = code - 320u32
+        return "Keypad ${n}"
+    }
+    match code {
+        32u32 => "Space",
+        39u32 => "'",
+        44u32 => ",",
+        45u32 => "-",
+        46u32 => ".",
+        47u32 => "/",
+        59u32 => ";",
+        61u32 => "=",
+        91u32 => "[",
+        92u32 => "\\",
+        93u32 => "]",
+        96u32 => "`",
+        257u32 => "Enter",
+        258u32 => "Tab",
+        259u32 => "Backspace",
+        260u32 => "Insert",
+        261u32 => "Delete",
+        262u32 => "Right",
+        263u32 => "Left",
+        264u32 => "Down",
+        265u32 => "Up",
+        266u32 => "Page Up",
+        267u32 => "Page Down",
+        268u32 => "Home",
+        269u32 => "End",
+        280u32 => "Caps Lock",
+        340u32 => "Left Shift",
+        341u32 => "Left Ctrl",
+        342u32 => "Left Alt",
+        344u32 => "Right Shift",
+        345u32 => "Right Ctrl",
+        346u32 => "Right Alt",
+        _ => "Key ${code}",
+    }
+}
+
+/// One line on how things stand.
+pub fn Client.status(c: Client) -> str {
+    match c.link {
+        .Away => "Not in a world",
+        .Asking => "Looking for Earshot on this server...",
+        .Silent => "This server does not have Earshot",
+        .Mismatch => "This server has another version of Earshot",
+        .Up => {
+            if c.talk.failed { "Microphone not available" }
+            else if c.settings.deafened { "Deafened: you hear nobody, nobody hears you" }
+            else if c.settings.muted { "Muted: your microphone is off" }
+            else if !c.company { "Nobody else is here, so your microphone is off" }
+            else { "Connected" }
+        }
+    }
+}
+
+/// Draws one HUD frame.
+pub fn Client.draw(mut c: Client) needs { marrow.Audio, marrow.Core, marrow.Input, marrow.Mic, marrow.Save, marrow.Ui, marrow.WorldRead } {
+    if c.link == .Away { return }
+    let shown: bool = marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == SCREEN_ID.to_u32()
+    if shown && !c.panel.open {
+        c.panel.open = true
+        c.panel.devices.clear()
+        let i: u32 = 0u32
+        while i < marrow.MIC_MAX_DEVICES {
+            let name: str = marrow.Mic.mic_device(i)
+            if name.len() == 0u64 { break }
+            c.panel.devices.push(name)
+            i += 1u32
+        }
+    }
+    if !shown && c.panel.open { c.panel.close() }
+    if shown {
+        c.draw_panel()
+        return
+    }
+    let hidden: str = marrow.Core.cfg_get_str("hud.hidden", "")
+    if hidden == "1" || hidden == "true" { return }
+    c.draw_hud()
+}
+
+priv fn Client.draw_hud(c: Client) needs { marrow.Core, marrow.Ui } {
+    // On a server without the mod there is nothing to show.
+    if c.link != .Up { return }
+    let (_vw, vh): (f32, f32) = marrow.Ui.viewport()
+    let x: f32 = 8.0f32
+    let y: f32 = vh.floor() - 19.0f32
+    if c.settings.deafened {
+        icon(EAR_ART, x, y, GREY, true)
+    } else if c.settings.muted {
+        icon(MIC_ART, x, y, GREY, true)
+    } else if c.company {
+        if c.talk.failed { icon(MIC_ART, x, y, RED, true) }
+        else { icon(MIC_ART, x, y, if c.talk.sending { GREEN } else { GREY }, false) }
+    }
+    let now: u64 = marrow.Core.wall_time_ns()
+    let noted: bool = c.panel.loud_ns != 0u64 && now < c.panel.loud_ns + LOUD_NOTE_NS
+    if noted || c.talk.loudness != .Normal {
+        let tint: u32 = if c.talk.loudness == .Shout { GOLD } else { WHITE }
+        words("earshot.loudness", c.talk.loudness.label(), x + 14.0f32, y + 2.0f32, tint)
+    }
+
+    if !c.settings.names || c.settings.deafened { return }
+    let row: f32 = 0.0f32
+    for i in 0u64..c.ears.speakers.len() {
+        if !c.ears.speakers[i].talking || c.ears.speakers[i].near < 0.005f32 || c.ears.speakers[i].name.len() == 0u64 { continue }
+        let name: str = c.ears.speakers[i].name
+        let w: f32 = marrow.Ui.measure_text(name, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW).ceil()
+        let ry: f32 = 8.0f32 + row * 14.0f32
+        fill(marrow.rect(x, ry, w + 14.0f32, 12.0f32), PLATE)
+        let bar: f32 = 1.0f32 + (c.ears.speakers[i].level * 9.0f32).round()
+        fill(marrow.rect(x + 3.0f32, ry + 11.0f32 - bar, 3.0f32, bar), GREEN)
+        let tint: u32 = match c.ears.speakers[i].loudness { .Whisper => GREY, .Normal => WHITE, .Shout => GOLD }
+        words("earshot.talking.${i}", name, x + 10.0f32, ry + 2.0f32, tint)
+        row += 1.0f32
+        if row >= 8.0f32 { return }
+    }
+}
+
+priv fn Client.draw_panel(mut c: Client) needs { marrow.Audio, marrow.Input, marrow.Mic, marrow.Save, marrow.Ui, marrow.WorldRead } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    let px: f32 = ((vw - PANEL_W) * 0.5f32).floor()
+    let top: f32 = std.f32.max(2.0f32, ((vh - PANEL_H - TAB_H) * 0.5f32).floor())
+    let py: f32 = top + TAB_H - 3.0f32
+    kit_vanilla.container_panel_sdk(th, "earshot.panel", "", marrow.rect(px, py, PANEL_W, PANEL_H))
+    let tabs: [str; 3] = ["Voice", "Players", "Keys"]
+    c.panel.tab = kit_vanilla.mc_tabs_sdk(th, "earshot.tab", tabs, c.panel.tab, marrow.rect(px + 4.0f32, top, PANEL_W - 8.0f32, TAB_H))
+
+    let x: f32 = px + PAD
+    let y: f32 = py + PAD
+    kit_vanilla.mc_label_sdk(th, "earshot.status", c.status(), x, y + 1.0f32)
+    let before: Settings = c.settings
+    match c.panel.tab {
+        1u32 => c.draw_players(th, x, y + 14.0f32),
+        2u32 => c.draw_keys(th, x, y + 14.0f32),
+        _ => c.draw_voice(th, x, y + 14.0f32),
+    }
+    if c.settings != before { c.settings.store(before) }
+}
+
+priv fn signed(v: f32) -> str {
+    let n: i32 = v.round().to_i32()
+    if n > 0i32 { "+${n}" } else { "${n}" }
+}
+
+priv fn Client.draw_voice(mut c: Client, th: kit_vanilla.VanillaTheme, x: f32, y: f32) needs { marrow.Audio, marrow.Mic, marrow.Save, marrow.Ui } {
+    let w: f32 = PANEL_W - PAD * 2.0f32
+    let half: f32 = (w - 4.0f32) * 0.5f32
+    let rx: f32 = x + half + 4.0f32
+
+    let talk_key: str = key_label(c.settings.keys[BIND_TALK])
+    let hold_text: str = "Hold ${talk_key} to talk"
+    let triggers: [str; 2] = [hold_text, "Talk any time"]
+    let picked: u32 = kit_vanilla.mc_cycle_button_sdk(th, "earshot.trigger", "", triggers, if c.settings.trigger == .Voice { 1u32 } else { 0u32 }, marrow.rect(x, y, w, ROW_H))
+    c.settings.trigger = if picked == 1u32 { .Voice } else { .Hold }
+
+    // The first entry is whatever the system uses; an unplugged choice falls back to showing that.
+    let names: Vec<str> = Vec.with_capacity<str>(c.panel.devices.len() + 1u64)
+    names.push("System default")
+    let at: u32 = 0u32
+    for i in 0u64..c.panel.devices.len() {
+        if c.panel.devices[i] == c.talk.device { at = (i + 1u64).to_u32() }
+        names.push(short_device(c.panel.devices[i]))
+    }
+    let next: u32 = kit_vanilla.mc_cycle_button_sdk(th, "earshot.device", "", names.view_of(), at, marrow.rect(x, y + ROW, w, ROW_H))
+    if next != at {
+        let device: str = if next == 0u32 { "" } else { c.panel.devices[(next - 1u32).to_u64()] }
+        c.talk.use_device(device)
+        marrow.Save.cfg_set("device", device)
+    }
+
+    let my: f32 = y + ROW * 2.0f32
+    let gate: f32 = meter_db(c.settings.gate_db)
+    let level: f32 = meter_db(c.talk.level_db)
+    let loud: bool = c.settings.trigger == .Hold || c.talk.level_db >= c.settings.gate_db
+    kit_vanilla.mc_progress_bar_sdk(th, "earshot.meter", level, if loud { 0x3FBF3FFFu32 } else { 0x808080FFu32 }, false, marrow.rect(x, my, w, 10.0f32))
+    if c.settings.trigger == .Voice {
+        fill(marrow.rect(x + 1.0f32 + (gate * (w - 3.0f32)).round(), my, 1.0f32, 10.0f32), WHITE)
+    }
+
+    let ry: f32 = my + 14.0f32
+    let gain_text: str = signed(c.settings.gain_db)
+    c.settings.gain_db = kit_vanilla.mc_slider_sdk(th, "earshot.gain", "Boost: ${gain_text} dB", c.settings.gain_db, -20.0f32, 30.0f32, 1.0f32, marrow.rect(x, ry, if c.settings.trigger == .Voice { half } else { w }, ROW_H))
+    if c.settings.trigger == .Voice {
+        let gate_text: str = signed(c.settings.gate_db)
+        c.settings.gate_db = kit_vanilla.mc_slider_sdk(th, "earshot.gate", "Opens at: ${gate_text} dB", c.settings.gate_db, -60.0f32, -10.0f32, 1.0f32, marrow.rect(rx, ry, half, ROW_H))
+    }
+    c.settings.auto_gain = kit_vanilla.mc_toggle_sdk(th, "earshot.auto", "Even out level", c.settings.auto_gain, marrow.rect(x, ry + ROW, half, ROW_H))
+    c.settings.denoise = kit_vanilla.mc_toggle_sdk(th, "earshot.denoise", "Remove noise", c.settings.denoise, marrow.rect(rx, ry + ROW, half, ROW_H))
+    let vol: i32 = (c.settings.volume * 100.0f32).round().to_i32()
+    c.settings.volume = kit_vanilla.mc_slider_sdk(th, "earshot.volume", "Voices: ${vol}%", c.settings.volume, 0.0f32, 2.0f32, 0.05f32, marrow.rect(x, ry + ROW * 2.0f32, half, ROW_H))
+    c.settings.walls = kit_vanilla.mc_toggle_sdk(th, "earshot.walls", "Walls muffle", c.settings.walls, marrow.rect(rx, ry + ROW * 2.0f32, half, ROW_H))
+    if kit_vanilla.mc_button_sdk(th, "earshot.echo", if c.panel.echo != 0u32 { "Stop test" } else { "Hear yourself" }, true, marrow.rect(x, ry + ROW * 3.0f32, half, ROW_H)) {
+        if c.panel.echo != 0u32 {
+            marrow.Audio.stream_close(c.panel.echo)
+            c.panel.echo = 0u32
+        } else {
+            c.panel.echo = marrow.Audio.stream_open()
+            if c.panel.echo != 0u32 {
+                let _: bool = marrow.Audio.stream_place(c.panel.echo, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 1.0f32, true)
+                write_silence(c.panel.echo, 2400u32)
+            }
+        }
+    }
+    c.settings.names = kit_vanilla.mc_toggle_sdk(th, "earshot.names", "Show who talks", c.settings.names, marrow.rect(rx, ry + ROW * 3.0f32, half, ROW_H))
+}
+
+/// Drops the driver's prefix and keeps what fits on a button.
+pub fn short_device(name: str) -> str {
+    let raw: [u8] = name
+    let prefix: str = "OpenAL Soft on "
+    let from: u64 = if name.starts_with(prefix) { prefix.len() } else { 0u64 }
+    let end: u64 = raw.len()
+    if end - from <= 36u64 { return std.text.from_utf8_lossy(raw[from..]) }
+    end = from + 34u64
+    // Never cut inside a character.
+    while end > from && (raw[end] & 0xC0u8) == 0x80u8 { end -= 1u64 }
+    let head: str = std.text.from_utf8_lossy(raw[from..end])
+    "${head}..."
+}
+
+priv fn Client.draw_players(mut c: Client, th: kit_vanilla.VanillaTheme, x: f32, y: f32) needs { marrow.Save, marrow.Ui, marrow.WorldRead } {
+    let w: f32 = PANEL_W - PAD * 2.0f32
+    if c.ears.speakers.len() == 0u64 {
+        kit_vanilla.mc_label_sdk(th, "earshot.nobody", "Whoever you hear shows up here.", x, y + 6.0f32)
+        return
+    }
+    let area: marrow.Rect = marrow.rect(x, y, w, ROW * 7.0f32)
+    let full: f32 = c.ears.speakers.len().to_f32() * ROW
+    let off: f32 = marrow.Ui.scroll_offset("earshot.players", area, full, area.h, ROW)
+    marrow.Ui.push_clip(area)
+    for i in 0u64..c.ears.speakers.len() {
+        let ry: f32 = y + i.to_f32() * ROW - off
+        if ry + ROW < y || ry > y + area.h { continue }
+        let name: str = if c.ears.speakers[i].name.len() > 0u64 { c.ears.speakers[i].name } else { "Unknown player" }
+        let was: f32 = c.ears.speakers[i].volume
+        let pct: i32 = (was * 100.0f32).round().to_i32()
+        let label: str = if pct == 0i32 { "${name}: muted" } else { "${name}: ${pct}%" }
+        let id: u32 = c.ears.speakers[i].id
+        let v: f32 = kit_vanilla.mc_slider_sdk(th, "earshot.player.${id}", label, was, 0.0f32, 2.0f32, 0.05f32, marrow.rect(x, ry, w, ROW_H))
+        if v != was { c.ears.set_volume(i, v) }
+    }
+    marrow.Ui.pop_clip()
+}
+
+priv fn Client.draw_keys(mut c: Client, th: kit_vanilla.VanillaTheme, x: f32, y: f32) needs { marrow.Input, marrow.Ui } {
+    let w: f32 = PANEL_W - PAD * 2.0f32
+    let half: f32 = (w - 4.0f32) * 0.5f32
+    let what: [str; 5] = ["Talk", "Mute microphone", "Silence everyone", "Whisper or shout", "This screen"]
+    if c.panel.binding < KEY_COUNT {
+        // Printable keys start at 32; Escape is 256 and closes the screen instead.
+        let code: u32 = 32u32
+        while code < 349u32 {
+            if code != marrow.KEY_ESCAPE && marrow.Input.key_just_pressed(code) {
+                c.settings.keys[c.panel.binding] = if code == marrow.KEY_BACKSPACE { 0u32 } else { code }
+                c.panel.binding = KEY_COUNT
+                break
+            }
+            code += 1u32
+        }
+    }
+    for i in 0u64..KEY_COUNT {
+        let ry: f32 = y + i.to_f32() * ROW
+        kit_vanilla.mc_label_sdk(th, "earshot.what.${i}", what[i], x, ry + 6.0f32)
+        let label: str = if c.panel.binding == i { "Press a key" } else { key_label(c.settings.keys[i]) }
+        if kit_vanilla.mc_button_sdk(th, "earshot.key.${i}", label, true, marrow.rect(x + half + 4.0f32, ry, half, ROW_H)) {
+            c.panel.binding = if c.panel.binding == i { KEY_COUNT } else { i }
+        }
+    }
+    kit_vanilla.mc_label_sdk(th, "earshot.keyhelp", "Backspace clears a key.", x, y + KEY_COUNT.to_f32() * ROW + 4.0f32)
+}

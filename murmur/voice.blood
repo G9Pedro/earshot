@@ -1,0 +1,258 @@
+/// Sound shaping on both ends of the codec: the microphone chain that runs before encoding, and
+/// the wall muffle that runs after decoding.
+namespace murmur
+
+priv const FULL_SCALE: f32 = 32768.0f32
+priv const SILENCE_DB: f32 = -120.0f32
+// -1 dBFS and the point about 3 dB below it where the limiter starts to lean in.
+priv const LIMIT_TOP: f32 = 29204.0f32
+priv const LIMIT_KNEE: f32 = 20675.0f32
+priv const AGC_TARGET_DB: f32 = -20.0f32
+priv const AGC_MAX_DB: f32 = 18.0f32
+priv const AGC_MIN_DB: f32 = -12.0f32
+priv const GATE_GAP_DB: f32 = 6.0f32
+priv const HANG_SECONDS: f32 = 0.3f32
+// Speech has to stand this far above the tracked room noise before auto gain believes it.
+priv const VOICE_OVER_NOISE_DB: f32 = 9.0f32
+
+/// Microphone settings, read on every call so a slider takes effect at once.
+@derive(Copy, Eq)
+pub struct MicConfig {
+    /// Manual input gain in dB.
+    pub gain_db: f32
+    /// Whether to ride the level toward about -20 dBFS.
+    pub auto_gain: bool
+    /// Level in dBFS at which voice activation opens.
+    pub gate_db: f32
+}
+
+/// What one block of microphone sound measured, after the high-pass and manual gain but before
+/// auto gain, so it lines up with [[MicConfig]]'s `gate_db`.
+@derive(Copy, Eq)
+pub struct MicLevel {
+    /// Block level in dBFS, never below -120.
+    pub rms_db: f32
+    /// Highest sample in dBFS, never below -120.
+    pub peak_db: f32
+    /// Whether voice activation is open.
+    pub speaking: bool
+}
+
+/// The microphone front end: high-pass, manual gain, auto gain, limiter, voice activation.
+pub struct MicChain {
+    priv z1: f64
+    priv z2: f64
+    priv trim: f32
+    priv agc_db: f32
+    priv ride: f32
+    priv voice_db: f32
+    priv noise_db: f32
+    priv heard: bool
+    priv env: f32
+    priv open: bool
+    priv hang: f32
+    priv voice_hang: f32
+}
+
+/// A chain at rest.
+pub fn MicChain.new() -> MicChain {
+    MicChain {
+        z1: 0.0, z2: 0.0, trim: 1.0, agc_db: 0.0, ride: 1.0, voice_db: AGC_TARGET_DB, noise_db: SILENCE_DB,
+        heard: false, env: 0.0, open: false, hang: 0.0, voice_hang: 0.0,
+    }
+}
+
+/// Keep a setting inside its range; a NaN from a broken config file counts as `lo`.
+priv fn tame(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x > lo) { lo } else if x > hi { hi } else { x }
+}
+
+priv fn db_to_gain(db: f32) -> f32 { (db * 0.16609640).exp2() }
+
+priv fn level_db(x: f32) -> f32 {
+    if x <= 0.0 { return SILENCE_DB }
+    std.f32.max(SILENCE_DB, 20.0 * (x / FULL_SCALE).log10())
+}
+
+@inline
+priv fn to_pcm(x: f32) -> i16 {
+    // The float cast saturates and maps NaN to zero, so this is total.
+    (x + 0.5).floor().to_i16()
+}
+
+/// Clean one block of microphone sound in place and report its level. Any block length works;
+/// time constants follow the length.
+pub fn MicChain.process(mut mic: MicChain, mut pcm: [i16], cfg: MicConfig) -> MicLevel {
+    let n = pcm.len()
+    if n == 0 { return MicLevel { rms_db: SILENCE_DB, peak_db: SILENCE_DB, speaking: mic.open } }
+    let seconds = n.to_f32() / 48000.0
+    let trim = db_to_gain(tame(cfg.gain_db, -60.0, 40.0))
+    let step = 1.0 / n.to_f32()
+
+    // First pass measures what the second pass will hear, without touching the samples.
+    let z1 = mic.z1
+    let z2 = mic.z2
+    let sum: f32 = 0.0
+    let peak: f32 = 0.0
+    let at = mic.trim
+    let slope = (trim - mic.trim) * step
+    for i in 0..n {
+        at += slope
+        let v = high_pass(mut z1, mut z2, pcm[i]) * at
+        sum += v * v
+        peak = std.f32.max(peak, v.abs())
+    }
+    let rms_db = level_db((sum * step).sqrt())
+    let level = MicLevel { rms_db, peak_db: level_db(peak), speaking: gate(mut mic, rms_db, tame(cfg.gate_db, -120.0, 0.0), seconds) }
+    let voiced = track_voice(mut mic, rms_db, seconds)
+
+    let ride = if cfg.auto_gain && voiced { db_to_gain(mic.agc_db) } else { 1.0 }
+    let gain = mic.trim * mic.ride
+    let glide = (trim * ride - gain) * step
+    let release = (-step * seconds * 12.0).exp()
+    for i in 0..n {
+        gain += glide
+        let v = high_pass(mut mic.z1, mut mic.z2, pcm[i]) * gain
+        mic.env = std.f32.max(v.abs(), mic.env * release)
+        pcm[i] = to_pcm(v * limit(mic.env))
+    }
+    mic.trim = trim
+    mic.ride = ride
+    // After a muted stretch the states shrink into denormals, which cost a hundred times more.
+    if mic.z1.abs() + mic.z2.abs() < 1e-12 {
+        mic.z1 = 0.0
+        mic.z2 = 0.0
+    }
+    if mic.env < 1e-6 { mic.env = 0.0 }
+    level
+}
+
+/// Second-order Butterworth high-pass at 80 Hz. Kept in `f64` because its poles sit so close to
+/// one that `f32` state would add audible rumble of its own.
+@inline
+priv fn high_pass(mut z1: f64, mut z2: f64, x: i16) -> f32 {
+    let v = x.to_f64()
+    let y = 0.99262235 * v + z1
+    z1 = -1.98524470 * v + 1.98519027 * y + z2
+    z2 = 0.99262235 * v - 0.98529914 * y
+    y.to_f32()
+}
+
+/// Gain that keeps a signal of envelope `env` under the ceiling, bending smoothly from the knee.
+@inline
+priv fn limit(env: f32) -> f32 {
+    if env <= LIMIT_KNEE { return 1.0 }
+    let room = LIMIT_TOP - LIMIT_KNEE
+    let t = (env - LIMIT_KNEE) / room
+    (LIMIT_KNEE + room * t / (1.0 + t)) / env
+}
+
+/// Voice activation with a 6 dB gap between opening and closing and a short hangover.
+priv fn gate(mut m: MicChain, rms_db: f32, open_db: f32, seconds: f32) -> bool {
+    let hold = if m.open { open_db - GATE_GAP_DB } else { open_db }
+    if rms_db >= hold && rms_db > SILENCE_DB {
+        m.open = true
+        m.hang = HANG_SECONDS
+    } else if m.open {
+        m.hang -= seconds
+        if m.hang <= 0.0 { m.open = false }
+    }
+    m.open
+}
+
+/// Follow the room noise and the talker's level, and move the learned gain. Returns whether this
+/// block is speech, the only time that gain may be applied.
+priv fn track_voice(mut m: MicChain, rms_db: f32, seconds: f32) -> bool {
+    if rms_db <= -90.0 {
+        // Digital silence says nothing about the room.
+        m.voice_hang -= seconds
+        return m.open && m.voice_hang > 0.0
+    }
+    if !m.heard {
+        m.heard = true
+        m.noise_db = rms_db
+    }
+    // Fall to a new minimum quickly, creep up slowly: pauses set the floor, words barely lift it.
+    let gap = rms_db - m.noise_db
+    m.noise_db += if gap < 0.0 { gap * std.f32.min(1.0, seconds * 12.0) } else { std.f32.min(gap, seconds * 2.0) }
+    if rms_db > m.noise_db + VOICE_OVER_NOISE_DB && m.open {
+        m.voice_hang = HANG_SECONDS
+        m.voice_db += (rms_db - m.voice_db) * std.f32.min(1.0, seconds * 1.5)
+        let want = tame(AGC_TARGET_DB - m.voice_db, AGC_MIN_DB, AGC_MAX_DB)
+        // Turning down protects ears, so it may move faster than turning up.
+        m.agc_db += tame(want - m.agc_db, -20.0 * seconds, 6.0 * seconds)
+    } else {
+        m.voice_hang -= seconds
+    }
+    m.open && m.voice_hang > 0.0
+}
+
+// Two equal one-pole filters in a row reach -3 dB at 0.644 of their own corner.
+priv const MUFFLE_OPEN_HZ: f32 = 16000.0f32
+priv const MUFFLE_SHUT_HZ: f32 = 777.0f32
+priv const MUFFLE_LOSS_DB: f32 = -4.0f32
+// Full travel from clear to walled takes 80 ms.
+priv const MUFFLE_SLEW: f32 = 0.00026041667f32
+priv const MUFFLE_BLOCK: u64 = 32u64
+
+/// A low-pass for speakers behind walls. Its corner glides, so changing the amount never clicks.
+pub struct Muffle {
+    priv now: f32
+    priv low1: f32
+    priv low2: f32
+}
+
+/// A muffle at rest, fully clear.
+pub fn Muffle.new() -> Muffle { Muffle { now: 0.0, low1: 0.0, low2: 0.0 } }
+
+/// One-pole coefficient, loudness and wet mix for a muffle amount.
+priv fn muffle_shape(now: f32) -> (f32, f32) {
+    let hz = MUFFLE_OPEN_HZ * (now * (MUFFLE_SHUT_HZ / MUFFLE_OPEN_HZ).log2()).exp2()
+    (1.0 - (-std.f32.TAU * hz / 48000.0).exp(), db_to_gain(MUFFLE_LOSS_DB * now))
+}
+
+/// Filter one block in place. `amount` runs from 0 (clear, bit-exact once the glide settles) to
+/// 1 (through a thick wall).
+pub fn Muffle.process(mut wall: Muffle, mut pcm: [i16], amount: f32) {
+    let n = pcm.len()
+    let goal = tame(amount, 0.0, 1.0)
+    if n == 0 { return }
+    if goal == 0.0 && wall.now == 0.0 {
+        // Park the filter on the signal so a later glide starts from here and not from stale state.
+        let last = pcm[n - 1].to_f32()
+        wall.low1 = last
+        wall.low2 = last
+        return
+    }
+    let start: u64 = 0
+    let (pole, loud) = muffle_shape(wall.now)
+    while start < n {
+        let end = std.num.min(n, start + MUFFLE_BLOCK)
+        let count = (end - start).to_f32()
+        let from = wall.now
+        let reach = MUFFLE_SLEW * count
+        wall.now += std.f32.max(-reach, std.f32.min(reach, goal - from))
+        let (next_pole, next_loud) = muffle_shape(wall.now)
+        let step = 1.0 / count
+        let t: f32 = 0.0
+        for i in start..end {
+            t += step
+            let k = pole + (next_pole - pole) * t
+            let g = loud + (next_loud - loud) * t
+            // The first eighth of the travel crossfades from the untouched signal.
+            let wet = std.f32.min(1.0, (from + (wall.now - from) * t) * 8.0)
+            let x = pcm[i].to_f32()
+            wall.low1 += k * (x - wall.low1)
+            wall.low2 += k * (wall.low1 - wall.low2)
+            pcm[i] = to_pcm(x + wet * (wall.low2 * g - x))
+        }
+        // Same denormal guard as the microphone, once per short run of samples.
+        if wall.low1.abs() + wall.low2.abs() < 1e-6 {
+            wall.low1 = 0.0
+            wall.low2 = 0.0
+        }
+        pole = next_pole
+        loud = next_loud
+        start = end
+    }
+}

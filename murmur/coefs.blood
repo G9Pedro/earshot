@@ -1,0 +1,217 @@
+/// Entropy models for energies and spectrum bins, written once per direction. Each packet starts
+/// from the trained tables, so a listener can join at any packet.
+namespace murmur
+
+priv const ENERGY_FLAGS: u64 = 8u64
+/// Energy steps told apart by modelled flags before six plain bits take over.
+priv const ENERGY_UNARY: i64 = 7i64
+priv const ROOMS: u64 = 14u64
+priv const NEAR: u64 = 7u64
+priv const ALONG: u64 = 3u64
+priv const TAIL_FLAGS: u64 = 14u64
+priv const ZERO_AT: u64 = 344u64
+priv const ONE_AT: u64 = 638u64
+priv const TAIL_AT: u64 = 932u64
+priv const MODELS: u64 = 1128u64
+/// Largest coded magnitude. The encoder clamps to it and the decoder cannot exceed it by much.
+priv const TOP_LEVEL: i32 = 4000i32
+
+/// Refill the working models from the trained start.
+priv fn models_reset(mut model: [u32]) {
+    for i in 0..MODELS { model[i] = START[i].to_u32() }
+}
+
+/// Class of the two neighbours below: exact for small values, coarse above.
+@inline
+priv fn near_class(m: i32) -> u64 {
+    if m <= 2 { return m.to_u64() }
+    if m <= 4 { return 3 }
+    if m <= 7 { return 4 }
+    if m <= 12 { 5 } else { 6 }
+}
+
+/// Class of a band's headroom, one per 3 dB.
+@inline
+priv fn room_class(room: i64) -> u64 { std.num.clamp((room + 12) >> 2, 0, 13).to_u64() }
+
+@inline
+priv fn enc_flag(mut r: RangeEnc, mut out: [u8], mut model: [u32], at: u64, bit: bool) {
+    let p = model[at]
+    range_enc_bit(mut r, mut out, p, bit)
+    model[at] = prob_step(p, bit, ADAPT)
+}
+
+@inline
+priv fn dec_flag(mut d: RangeDec, src: [u8], mut model: [u32], at: u64) -> bool {
+    let p = model[at]
+    let bit = range_dec_bit(mut d, src, p)
+    model[at] = prob_step(p, bit, ADAPT)
+    bit
+}
+
+/// Code every energy as its distance from [[predict]].
+priv fn enc_energies(mut r: RangeEnc, mut out: [u8], mut model: [u32], energy: [i64], short: bool) {
+    for i in 0..band_count(short) {
+        let at = energy_slot(short, i)
+        let d = energy[i] - predict(energy, short, i)
+        let size = d.abs()
+        enc_flag(mut r, mut out, mut model, at, size > 0)
+        if size > 0 {
+            enc_flag(mut r, mut out, mut model, at + 1, d < 0)
+            let t: i64 = 1
+            while t < ENERGY_UNARY {
+                enc_flag(mut r, mut out, mut model, at + 1 + t.to_u64(), size > t)
+                if size <= t { break }
+                t += 1
+            }
+            if t == ENERGY_UNARY { range_enc_raw(mut r, mut out, (size - ENERGY_UNARY).to_u64(), 6) }
+        }
+    }
+}
+
+/// Read what [[enc_energies]] wrote. False when an index leaves the legal range.
+priv fn dec_energies(mut d: RangeDec, src: [u8], mut model: [u32], mut energy: [i64], short: bool) -> bool {
+    for i in 0..band_count(short) {
+        let at = energy_slot(short, i)
+        let size: i64 = 0
+        let down = false
+        if dec_flag(mut d, src, mut model, at) {
+            down = dec_flag(mut d, src, mut model, at + 1)
+            size = 1
+            while size < ENERGY_UNARY && dec_flag(mut d, src, mut model, at + 1 + size.to_u64()) { size += 1 }
+            if size == ENERGY_UNARY { size += range_dec_raw(mut d, src, 6).to_i64() }
+        }
+        let guess = predict(energy, short, i)
+        let e = if down { guess - size } else { guess + size }
+        if e < 0 || e > TOP_ENERGY { return false }
+        energy[i] = e
+    }
+    true
+}
+
+/// Magnitude contexts of the bin at `k`: the two bins below it in this block, and the same bin of
+/// the block before when blocks are short.
+@inline
+priv fn bin_context(level: [i32], k: u64, stride: u64, room: u64, block: u64) -> u64 {
+    let a = if k >= stride { level[k - stride].abs() } else { 0 }
+    let b = if k >= 2 * stride { level[k - 2 * stride].abs() } else { 0 }
+    let along: u64 = if block > 0 { std.num.min(level[k - 1].abs(), 2).to_u64() } else { 0 }
+    (room * NEAR + near_class(2 * a + b)) * ALONG + along
+}
+
+/// Bits a modelled flag costs, read from [[cost_table]].
+@inline
+priv fn flag_cost(cost: [f32], p: u32, bit: bool) -> f32 {
+    cost[((if bit { PROB_ONE - p } else { p }) >> 6).to_u64()]
+}
+
+/// Cost in bits by probability, in steps of 1/512.
+priv fn cost_table() -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(513)
+    for i in 0..513u64 { v.push(-((i.to_f32() + 0.5) / 512.0).log2()) }
+    v
+}
+
+/// Whether magnitude `m` is worth its bits over `m - 1`, where `over` is how far the exact value
+/// stands above `m - 1`. Uses the models as they are now, so both sides of the trade are real.
+@inline
+priv fn worth(model: [u32], cost: [f32], ctx: u64, tail: u64, m: i32, over: f32) -> bool {
+    let extra: f32 = 0.0
+    if m == 1 {
+        let zero = model[ZERO_AT + ctx]
+        extra = flag_cost(cost, zero, true) + 1.0 + flag_cost(cost, model[ONE_AT + ctx], false) - flag_cost(cost, zero, false)
+    } else if m == 2 {
+        let one = model[ONE_AT + ctx]
+        extra = flag_cost(cost, one, true) + flag_cost(cost, model[tail], false) - flag_cost(cost, one, false)
+    } else {
+        let at = tail + (m - 3).to_u64()
+        extra = flag_cost(cost, model[at], true) + flag_cost(cost, model[at + 1], false) - flag_cost(cost, model[at], false)
+    }
+    2.0 * over >= 1.0 + BIT_WEIGHT * extra
+}
+
+/// Quantize and code every band that earns it, leaving what was sent in `level`.
+priv fn enc_levels(mut r: RangeEnc, mut out: [u8], mut model: [u32], cost: [f32], spec: [f32], mut level: [i32], energy: [i64], step: [i64], short: bool) {
+    for x in mut level { x = 0 }
+    for i in 0..band_count(short) {
+        if r.over { return }
+        if !coded(energy[i], step[i]) { continue }
+        let room = room_class(headroom(energy[i], step[i]))
+        let tail = TAIL_AT + room * TAIL_FLAGS
+        let inv = (step[i].to_f32() * -0.125).exp2()
+        let s = band_span(short, i)
+        let block = if short { i / SHORT_BANDS } else { 0 }
+        let k = s.from
+        while k < s.to {
+            let ctx = bin_context(level, k, s.stride, room, block)
+            let v = spec[k]
+            let a = v.abs() * inv
+            let size = std.num.min((a + 0.5).to_i32(), TOP_LEVEL)
+            // Past a dozen the bits per level are too few to change the answer.
+            if size > 0 && size < 12 && !worth(model, cost, ctx, tail, size, a - (size - 1).to_f32()) { size -= 1 }
+            enc_flag(mut r, mut out, mut model, ZERO_AT + ctx, size > 0)
+            if size > 0 {
+                level[k] = if v < 0.0 { -size } else { size }
+                range_enc_raw(mut r, mut out, if v < 0.0 { 1 } else { 0 }, 1)
+                enc_flag(mut r, mut out, mut model, ONE_AT + ctx, size > 1)
+                if size > 1 { enc_tail(mut r, mut out, mut model, tail, size) }
+            }
+            k += s.stride
+        }
+    }
+}
+
+/// Magnitudes of two and up: modelled unary, then an Elias-gamma escape.
+priv fn enc_tail(mut r: RangeEnc, mut out: [u8], mut model: [u32], at: u64, size: i32) {
+    let t: u64 = 0
+    let left = (size - 2).to_u64()
+    while t < TAIL_FLAGS {
+        enc_flag(mut r, mut out, mut model, at + t, left > t)
+        if left <= t { return }
+        t += 1
+    }
+    let v = left - TAIL_FLAGS + 1
+    let bits: u64 = 0
+    while (v >> (bits + 1)) > 0 { bits += 1 }
+    for _ in 0..bits { range_enc_raw(mut r, mut out, 1, 1) }
+    range_enc_raw(mut r, mut out, 0, 1)
+    if bits > 0 { range_enc_raw(mut r, mut out, v, bits) }
+}
+
+priv fn dec_tail(mut d: RangeDec, src: [u8], mut model: [u32], at: u64) -> i32 {
+    let t: u64 = 0
+    while t < TAIL_FLAGS {
+        if !dec_flag(mut d, src, mut model, at + t) { return (t + 2).to_i32() }
+        t += 1
+    }
+    let bits: u64 = 0
+    // Twelve bits already reach past the largest level an encoder writes.
+    while bits < 12 && range_dec_raw(mut d, src, 1) == 1 { bits += 1 }
+    let low: u64 = if bits > 0 { range_dec_raw(mut d, src, bits) } else { 0 }
+    ((1u64 << bits) + low + TAIL_FLAGS + 1).to_i32()
+}
+
+/// Read what [[enc_levels]] wrote. `level` must arrive zeroed.
+priv fn dec_levels(mut d: RangeDec, src: [u8], mut model: [u32], mut level: [i32], energy: [i64], step: [i64], short: bool) {
+    for i in 0..band_count(short) {
+        // A stream that has run dry only yields invented bins; stop, the caller rejects it.
+        if d.at > src.len() + 4 { return }
+        if !coded(energy[i], step[i]) { continue }
+        let room = room_class(headroom(energy[i], step[i]))
+        let s = band_span(short, i)
+        let block = if short { i / SHORT_BANDS } else { 0 }
+        let k = s.from
+        while k < s.to {
+            let ctx = bin_context(level, k, s.stride, room, block)
+            if dec_flag(mut d, src, mut model, ZERO_AT + ctx) {
+                let down = range_dec_raw(mut d, src, 1) == 1
+                let size: i32 = 1
+                if dec_flag(mut d, src, mut model, ONE_AT + ctx) {
+                    size = dec_tail(mut d, src, mut model, TAIL_AT + room * TAIL_FLAGS)
+                }
+                level[k] = if down { -size } else { size }
+            }
+            k += s.stride
+        }
+    }
+}

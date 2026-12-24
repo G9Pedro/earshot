@@ -1,0 +1,204 @@
+/// Where Marrow calls in. Both halves live in one box, because in singleplayer and on a LAN host
+/// they share a process.
+namespace earshot
+
+priv const HELLO_NS: u64 = 1_000_000_000u64
+priv const KEEP_NS: u64 = 3_000_000_000u64
+priv const LOST_NS: u64 = 12_000_000_000u64
+
+/// Whether the server answers.
+@derive(Copy, Eq)
+pub enum Link {
+    /// Not in a world.
+    Away,
+    /// Waiting for an answer.
+    Asking,
+    /// The server has not answered for a while, so it probably lacks the mod.
+    Silent,
+    /// The server speaks another version.
+    Mismatch,
+    /// Voice works.
+    Up,
+}
+
+/// The player's half.
+pub struct Client {
+    /// Settings in force.
+    pub settings: Settings
+    /// Own voice.
+    pub talk: Talk
+    /// Everyone else.
+    pub ears: Ears
+    /// State of the connection.
+    pub link: Link
+    /// Ranges the server announced.
+    pub ranges: Ranges
+    /// Whether anyone else is on the server.
+    pub company: bool
+    /// Settings screen state.
+    pub panel: Panel
+    priv asked_ns: u64
+    priv since_ns: u64
+    priv answered_ns: u64
+}
+
+/// Everything the mod remembers.
+pub struct State {
+    /// The server's half.
+    pub relay: Relay
+    /// The player's half: empty until the first frame, so a dedicated server never makes one.
+    pub client: Vec<Client>
+}
+
+/// A state at rest.
+pub fn State.new() -> State { State { relay: Relay.new(), client: Vec.new<Client>() } }
+
+/// A client with its settings loaded.
+pub fn Client.new() -> Client needs { marrow.Save } {
+    let c: Client = Client {
+        settings: Settings.load(), talk: Talk.new(), ears: Ears.new(), link: .Away, ranges: Ranges.new(), company: false,
+        panel: Panel.new(), asked_ns: 0u64, since_ns: 0u64, answered_ns: 0u64,
+    }
+    c.talk.device = marrow.Save.cfg_get("device", "")
+    c
+}
+
+priv fn Client.leave(mut c: Client) needs { marrow.Audio, marrow.Mic } {
+    c.talk.sending = false
+    c.talk.hold(false, 0u64)
+    c.ears.clear()
+    c.panel.close()
+    c.link = .Away
+    c.company = false
+    c.asked_ns = 0u64
+}
+
+/// One frame of the client's half.
+pub fn Client.frame(mut c: Client) needs { marrow.Audio, marrow.Core, marrow.Input, marrow.Mic, marrow.Net, marrow.Save, marrow.Ui, marrow.WorldRead } {
+    if marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) is .None {
+        if c.link != .Away { c.leave() }
+        return
+    }
+    let now: u64 = marrow.Core.wall_time_ns()
+    if c.link == .Away {
+        c.link = .Asking
+        c.since_ns = now
+        c.answered_ns = 0u64
+    }
+    let wait: u64 = if c.link == .Up { KEEP_NS } else { HELLO_NS }
+    if c.asked_ns == 0u64 || now >= c.asked_ns + wait {
+        c.asked_ns = now
+        let hi: [u8; 2] = [0u8; 2]
+        let n: u64 = write_hello(mut hi)
+        let _: bool = marrow.Net.send_server(marrow.channel_hash(CHANNEL_UP), hi[0u64..n])
+    }
+
+    let me: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let down: u64 = marrow.channel_hash(CHANNEL_DOWN)
+    let buf: [u8; 256] = [0u8; 256]
+    while marrow.Net.recv(down, mut buf) is .Some((_from, len)) {
+        if len == 0u32 || len.to_u64() > buf.len() { continue }
+        let msg: [u8] = buf[0u64..len.to_u64()]
+        if msg[0u64] == MSG_WELCOME {
+            c.answered_ns = now
+            match read_welcome(msg) {
+                .Some((ranges, company)) => {
+                    c.ranges = ranges
+                    c.company = company
+                    c.link = .Up
+                }
+                .None => { c.link = .Mismatch }
+            }
+        } else if c.link == .Up {
+            c.ears.hear(msg, me, c.ranges, c.settings, now)
+        }
+    }
+    let quiet_since: u64 = if c.answered_ns != 0u64 { c.answered_ns } else { c.since_ns }
+    if now > quiet_since + LOST_NS && c.link != .Silent {
+        c.link = .Silent
+        c.ears.clear()
+    }
+
+    // Muted, alone or without a server, the microphone is really off, not just ignored.
+    let may: bool = c.link == .Up && c.company && !c.settings.muted && !c.settings.deafened
+    c.talk.hold(may || c.panel.open, now)
+    if !may { c.talk.stop() }
+    let code: u32 = c.settings.keys[BIND_TALK]
+    let key: bool = code != 0u32 && marrow.Input.key_down(code) && (c.talk.sending || !marrow.Ui.gui_screen_open())
+    c.talk.pump(c.settings, key, may, c.panel.echo, now)
+    c.ears.tend(me, dim, c.ranges, c.settings, marrow.Core.dt(), now)
+}
+
+priv fn pressed(code: u32) -> bool needs { marrow.Input } {
+    code != 0u32 && marrow.Input.key_just_pressed(code)
+}
+
+/// Acts on the toggle keys. Runs in the client tick, which sees each press exactly once.
+pub fn Client.keys(mut c: Client) needs { marrow.Core, marrow.Input, marrow.Save, marrow.Ui } {
+    if marrow.Ui.gui_screen_open() || c.link == .Away { return }
+    let before: Settings = c.settings
+    let k: [u32; 5] = before.keys
+    if pressed(k[BIND_MUTE]) { c.settings.muted = !c.settings.muted }
+    if pressed(k[BIND_DEAFEN]) { c.settings.deafened = !c.settings.deafened }
+    if pressed(k[BIND_LOUDNESS]) {
+        c.talk.loudness = match c.talk.loudness { .Normal => .Shout, .Shout => .Whisper, .Whisper => .Normal }
+        c.panel.loud_ns = marrow.Core.wall_time_ns()
+    }
+    if c.settings != before { c.settings.store(before) }
+    if pressed(k[BIND_SETTINGS]) { let _: bool = marrow.Ui.open_local_screen(SCREEN_ID) }
+}
+
+/// Loads the server's ranges.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
+    lease.value.relay.load()
+    marrow.state_release<State>(move lease)
+}
+
+/// Picks up an edited config file.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
+    lease.value.relay.load()
+    if lease.value.client.len() > 0u64 { lease.value.client[0u64].settings = Settings.load() }
+    marrow.state_release<State>(move lease)
+}
+
+/// Lets everything go before the mod is replaced.
+pub fn on_shutdown() needs { marrow.Core } { marrow.state_drop<State>() }
+
+/// Refreshes where the players are.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead } {
+    let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
+    lease.value.relay.tick()
+    marrow.state_release<State>(move lease)
+}
+
+/// Relays voice the moment it arrives.
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net } {
+    let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
+    lease.value.relay.drain()
+    marrow.state_release<State>(move lease)
+}
+
+/// Runs the client's half once a frame, menus and hidden HUD included.
+pub fn on_frame_begin() needs { marrow.Audio, marrow.Core, marrow.Input, marrow.Mic, marrow.Net, marrow.Save, marrow.Ui, marrow.WorldRead } {
+    let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
+    if lease.value.client.len() == 0u64 { lease.value.client.push(Client.new()) }
+    lease.value.client[0u64].frame()
+    marrow.state_release<State>(move lease)
+}
+
+/// Handles the toggle keys.
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Save, marrow.Ui } {
+    let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
+    if lease.value.client.len() > 0u64 { lease.value.client[0u64].keys() }
+    marrow.state_release<State>(move lease)
+}
+
+/// Draws the microphone, who is talking, and the settings screen.
+pub fn on_hud_2d() needs { marrow.Audio, marrow.Core, marrow.Input, marrow.Mic, marrow.Save, marrow.Ui, marrow.WorldRead } {
+    let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
+    if lease.value.client.len() > 0u64 { lease.value.client[0u64].draw() }
+    marrow.state_release<State>(move lease)
+}

@@ -1,0 +1,325 @@
+namespace murmur
+
+test "bad arguments are refused" {
+    let enc = Encoder.new()
+    let out = filled(200, 0u8)
+    assert enc.encode(hush(1000), 88, mut out) == 0
+    assert enc.encode(hush(FRAME), 39, mut out) == 0
+    let tight = filled(60, 0u8)
+    assert enc.encode(hush(FRAME), 88, mut tight) == 0
+    assert enc.encode(sine(1, 440.0, 9000.0), 5000, mut out) <= MAX_PACKET
+    let dec = Decoder.new()
+    let small = filled(10, 5i16)
+    assert !dec.decode(out, mut small)
+    assert small[9] == 0
+}
+
+/// Encode `pcm` at several budgets; [[trip]] asserts each packet fits and decodes.
+priv fn check_fits(pcm: Vec<i16>) {
+    for budget in [40u64, 41, 64, 88, 200] {
+        let t = trip(pcm, budget, true)
+        assert t.packets.len() == pcm.len() / FRAME
+    }
+}
+
+test "no signal overflows its budget: noise, squares, sines" {
+    check_fits(static_noise(6, 32767.0))
+    check_fits(static_noise(4, 3.0))
+    check_fits(sine(6, 997.0, 32767.0))
+    check_fits(sine(4, 60.0, 32767.0))
+    check_fits(sine(4, 15900.0, 32767.0))
+    let square = hush(6 * FRAME)
+    for i in 0..square.len() { square[i] = if (i / 109) % 2 == 0 { 32767 } else { -32768 } }
+    check_fits(square)
+}
+
+test "no signal overflows its budget: impulses, combs, gated bursts, speech" {
+    let clicks = hush(8 * FRAME)
+    for i in 0..clicks.len() {
+        if i % 1500 == 700 { clicks[i] = 32767 }
+    }
+    check_fits(clicks)
+    // Tones in every other band make the energies as jumpy as sound can.
+    let comb = zeros(6 * FRAME)
+    for b in 0..LONG_BANDS {
+        if b % 2 == 0 {
+            let hz = (LONG_EDGE[b] + LONG_EDGE[b + 1]).to_f32() * 11.71875
+            for i in 0..comb.len() { comb[i] += 2900.0 * (std.f32.TAU * hz * i.to_f32() / 48000.0).sin() }
+        }
+    }
+    let pcm = hush(6 * FRAME)
+    for i in 0..pcm.len() { pcm[i] = to_pcm(comb[i]) }
+    check_fits(pcm)
+    for i in 0..pcm.len() {
+        if (i / 300) % 3 != 0 { pcm[i] = 0 }
+    }
+    check_fits(pcm)
+    check_fits(talk(24, 120.0))
+}
+
+test "energies too jumpy for the budget are ironed out until they fit" {
+    let enc = Encoder.new()
+    let out = filled(MAX_PACKET, 0u8)
+    let dec = Decoder.new()
+    let sound = hush(FRAME)
+    for i in 0..MOST_BANDS { enc.energy[i] = if i % 2 == 0 { TOP_ENERGY } else { 0 } }
+    assert fit(mut enc, false, MIN_BUDGET, mut out) == 0
+    let n = iron(mut enc, MIN_BUDGET, mut out)
+    assert n > 0 && n <= MIN_BUDGET
+    assert dec.decode(out.view_of()[0..n], mut sound)
+}
+
+test "silence costs one byte and stays silent" {
+    let t = trip(hush(5 * FRAME), 88, true)
+    assert t.bytes == 5
+    for x in t.sound { assert x == 0 }
+}
+
+test "a quality ceiling makes easy frames smaller" {
+    let hard = trip(talk(40, 120.0), 88, true)
+    let easy = trip(sine(40, 440.0, 8000.0), 88, true)
+    assert easy.bytes * 10 < hard.bytes * 9
+}
+
+/// Feed one packet of any shape and check the decoder's own state stays finite.
+priv fn check_survives(mut dec: Decoder, packet: [u8], mut out: Vec<i16>) {
+    let _ = dec.decode(packet, mut out)
+    for x in dec.line { assert x.is_finite() }
+}
+
+test "random bytes never trap and never poison the decoder" (seed: u64) {
+    let s = (seed + 1).to_u32() * 7919
+    let dec = Decoder.new()
+    let out = hush(FRAME)
+    let bytes = filled(260, 0u8)
+    for round in 0..150u64 {
+        for b in mut bytes { b = (noise(mut s) * 127.9).to_i8().to_u8() }
+        let n = (noise(mut s).abs() * 259.0).to_u64()
+        // Most rounds get a plausible first byte so the damage reaches the deeper parsers.
+        if round % 5 == 0 {
+            for b in mut bytes { b = b | 0xF0 }
+        }
+        if round % 4 != 0 { bytes[0] = (VERSION << 4) | (round % 2).to_u8() }
+        check_survives(mut dec, bytes.view_of()[0..n], mut out)
+    }
+    let nothing: Vec<u8> = []
+    check_survives(mut dec, nothing, mut out)
+    let good = trip(talk(6, 110.0), 88, true)
+    for p in good.packets { assert dec.decode(p, mut out) }
+    let clean = play(good.packets)
+    for i in OVERLAP..FRAME { assert out[i] == clean[5 * FRAME + i] }
+}
+
+test "cut and flipped packets never trap" (seed: u64) {
+    let s = (seed + 5).to_u32() * 104729
+    let good = trip(talk(24, 130.0), 88, true)
+    let dec = Decoder.new()
+    let out = hush(FRAME)
+    for p in good.packets {
+        for _ in 0..4u64 {
+            let bad = p.clone()
+            for _ in 0..3u64 {
+                let at = (noise(mut s).abs() * bad.len().to_f32()).to_u64() % bad.len()
+                bad[at] = bad[at] ^ (1u8 << (noise(mut s).abs() * 7.9).to_u8())
+            }
+            check_survives(mut dec, bad, mut out)
+            let keep = (noise(mut s).abs() * p.len().to_f32()).to_u64()
+            check_survives(mut dec, p.view_of()[0..keep], mut out)
+        }
+    }
+}
+
+test "a packet cut short or padded is noticed" {
+    let good = trip(talk(24, 130.0), 88, true)
+    let dec = Decoder.new()
+    let out = hush(FRAME)
+    for p in good.packets {
+        if p.len() < 20 { continue }
+        assert !dec.decode(p.view_of()[0..p.len() - 10], mut out)
+        let long = p.clone()
+        for _ in 0..8u64 { long.push(1) }
+        assert !dec.decode(long, mut out)
+    }
+}
+
+test "a malformed packet sounds exactly like a lost one" {
+    let good = trip(talk(12, 130.0), 88, true)
+    let a = Decoder.new()
+    let b = Decoder.new()
+    let x = hush(FRAME)
+    let y = hush(FRAME)
+    for p in good.packets { assert a.decode(p, mut x) && b.decode(p, mut y) }
+    let junk: Vec<u8> = [0xFF, 1, 2]
+    for _ in 0..7u64 {
+        assert !a.decode(junk, mut x)
+        b.conceal(mut y)
+        for i in 0..FRAME { assert x[i] == y[i] }
+    }
+}
+
+/// Drop packets at random and check for clicks and for full recovery behind every gap.
+priv fn check_loss(rate: f32, seed0: u32) {
+    let good = trip(talk(90, 120.0), 88, true)
+    let clean = play(good.packets)
+    let seed = seed0
+    let holes: Vec<Vec<u8>> = []
+    let lost: u64 = 0
+    for p in good.packets {
+        if (noise(mut seed) + 1.0) * 0.5 < rate {
+            holes.push([])
+            lost += 1
+        } else {
+            holes.push(p.clone())
+        }
+    }
+    assert lost > 0
+    let rough = play(holes)
+    assert worst_jump(rough, true) <= worst_jump(clean, false)
+    assert worst_jump(rough, false) <= worst_jump(clean, false) * 3 / 2
+    for f in 0..holes.len() {
+        if holes[f].len() == 0 { continue }
+        // Only the lap can still carry the gap; behind it the sound is bit for bit the same.
+        let lap: u64 = if f == 0 || holes[f - 1].len() > 0 { 0 } else { OVERLAP }
+        for i in lap..FRAME { assert rough[f * FRAME + i] == clean[f * FRAME + i] }
+    }
+}
+
+test "5 percent loss does not click and leaves no trace" { check_loss(0.05, 21) }
+
+test "20 percent loss does not click and leaves no trace" { check_loss(0.2, 22) }
+
+test "concealment fades to silence" {
+    let good = trip(talk(12, 130.0), 88, true)
+    let dec = Decoder.new()
+    let out = hush(FRAME)
+    for p in good.packets { assert dec.decode(p, mut out) }
+    let before = rms(out, 0, FRAME)
+    dec.conceal(mut out)
+    assert rms(out, OVERLAP, FRAME) > before * 0.2
+    for _ in 0..4u64 { dec.conceal(mut out) }
+    assert rms(out, OVERLAP, FRAME) < before * 0.2
+    dec.conceal(mut out)
+    dec.conceal(mut out)
+    for x in out { assert x == 0 }
+}
+
+test "reset makes both ends forget" {
+    let pcm = talk(8, 140.0)
+    let enc = Encoder.new()
+    let dec = Decoder.new()
+    let packet = filled(MAX_PACKET, 0u8)
+    let out = hush(FRAME)
+    let first: Vec<i16> = []
+    for round in 0..2u64 {
+        for f in 0..8u64 {
+            let n = enc.encode(pcm.view_of()[f * FRAME..(f + 1) * FRAME], 88, mut packet)
+            assert dec.decode(packet.view_of()[0..n], mut out)
+            for i in 0..FRAME {
+                if round == 0 {
+                    first.push(out[i])
+                } else {
+                    assert out[i] == first[f * FRAME + i]
+                }
+            }
+        }
+        enc.reset()
+        dec.reset()
+    }
+}
+
+/// Total power of the frames `[40, 75)` (talker in noise) and `[95, 120)` (noise alone) after
+/// coding, and the loudest of the noise frames.
+priv fn powers(pcm: Vec<i16>, denoise: bool) -> (f32, f32, f32) {
+    let enc = Encoder.new()
+    enc.set_denoise(denoise)
+    let dec = Decoder.new()
+    let packet = filled(MAX_PACKET, 0u8)
+    let out = hush(FRAME)
+    let speech: f32 = 0.0
+    let still: f32 = 0.0
+    let peak: f32 = 0.0
+    for f in 0..120u64 {
+        let n = enc.encode(pcm.view_of()[f * FRAME..(f + 1) * FRAME], 88, mut packet)
+        assert dec.decode(packet.view_of()[0..n], mut out)
+        let p = rms(out, 0, FRAME)
+        if f >= 95 {
+            still += p * p
+            peak = std.f32.max(peak, p * p)
+        }
+        if f >= 40 && f < 75 { speech += p * p }
+    }
+    (speech, still, peak)
+}
+
+test "denoise cuts steady noise by about 12 dB and leaves a talker standing" {
+    let pcm = talk(120, 120.0)
+    let hiss = static_noise(120, 500.0)
+    for i in 0..pcm.len() {
+        // The end is noise alone.
+        let v: i32 = if i < 75 * FRAME { pcm[i].to_i32() } else { 0 }
+        pcm[i] = to_pcm((v + hiss[i].to_i32()).to_f32())
+    }
+    let (speech_off, still_off, _) = powers(pcm, false)
+    let (speech_on, still_on, peak_on) = powers(pcm, true)
+    let cut = 10.0 * (still_off / still_on).log10()
+    let kept = 10.0 * (speech_off / speech_on).log10()
+    let _ = dbg("denoise: noise down ${cut} dB, talker down ${kept} dB")
+    assert cut > 9.0 && cut < 14.0
+    assert kept < 1.5
+    // Residue that pumps would push single frames well over the average.
+    assert 10.0 * (peak_on * 25.0 / still_on).log10() < 2.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lean_frames(mut enc: Encoder, mut dec: Decoder, pcm: [i16], mut packet: [u8], mut out: [i16]) -> bool {
+    let ok = true
+    for f in 0..pcm.len() / FRAME {
+        let n = enc.encode(pcm[f * FRAME..(f + 1) * FRAME], 88, mut packet)
+        ok = dec.decode(packet[0..n], mut out) && ok
+    }
+    ok = !dec.decode(packet[0..3], mut out) && ok
+    dec.conceal(mut out)
+    enc.reset()
+    dec.reset()
+    ok
+}
+
+test "encode, decode and conceal never touch the heap" {
+    let enc = Encoder.new()
+    enc.set_denoise(true)
+    let dec = Decoder.new()
+    let packet = filled(MAX_PACKET, 0u8)
+    let out = hush(FRAME)
+    let pcm = talk(30, 120.0)
+    assert lean_frames(mut enc, mut dec, pcm, mut packet, mut out)
+}
+
+@overflow(wrap)
+priv fn levels_sum(level: Vec<i32>) -> u32 {
+    let h: u32 = 2166136261
+    for x in level { h = (h ^ x.to_u32()) * 16777619 }
+    h
+}
+
+/// Checksum of the levels one packet parses to, or zero if it is refused.
+priv fn parsed_sum(packet: Vec<u8>) -> u32 {
+    let dec = Decoder.new()
+    if parse(mut dec, packet) { levels_sum(dec.level) } else { 0 }
+}
+
+// Two packets from version 1 of the format. If this fails, old and new builds no longer
+// understand each other: bump `VERSION` and record new ones.
+test "packets recorded from version 1 still parse to the same levels" {
+    let long: Vec<u8> = [
+        16, 128, 142, 242, 51, 47, 166, 169, 52, 171, 228, 181, 177, 118, 243, 27, 83, 58, 104, 111, 220, 204, 147, 68, 203, 213, 166, 142,
+        73, 30, 228, 170, 248, 46, 214, 59, 156, 214, 32, 51, 221, 152, 183, 164, 15, 34, 25, 218, 102, 216, 140, 149, 238, 161, 208, 239,
+        60, 215, 99, 107, 240, 108, 243, 211, 133, 29, 147, 171, 232, 255, 167, 67, 240, 213, 132, 235, 148, 221, 108, 212, 146, 128,
+    ]
+    let short: Vec<u8> = [
+        17, 238, 147, 14, 241, 9, 207, 146, 200, 126, 37, 82, 10, 77, 56, 83, 42, 79, 5, 250, 150, 107, 64, 91, 253, 190, 173, 238, 163,
+        45, 175, 209, 54, 102, 253, 143, 94, 241, 84, 188, 93, 213, 178, 73, 1, 144, 120, 245, 94, 74, 91, 98, 33, 108, 19, 231, 9, 79,
+        13, 22, 78, 66, 20, 229, 196, 119, 202, 47, 97, 9, 125, 190, 152, 228, 16, 246, 238, 32, 27, 198, 231, 228,
+    ]
+    assert parsed_sum(long) == 4119936042
+    assert parsed_sum(short) == 2983184155
+}

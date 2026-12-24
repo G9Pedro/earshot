@@ -1,0 +1,86 @@
+/// Noise suppression on the encoder's own spectrum: a minimum-statistics noise floor per band and
+/// a smoothed Wiener gain that never cuts more than 12 dB.
+namespace murmur
+
+// Six windows of twelve frames: a pause anywhere in the last 1.5 s resets the floor.
+priv const FLOOR_WINDOWS: u64 = 6u64
+priv const FLOOR_FRAMES: u64 = 12u64
+priv const FLOOR_FALL: f32 = 0.8f32
+priv const FLOOR_BIAS: f32 = 6.0f32
+priv const LEAST_GAIN: f32 = 0.25f32
+
+/// Per-band state of the suppressor. The bands are the long-block ones for both layouts, since a
+/// spectrum position means the same frequency in either.
+priv struct Cleaner {
+    priv smooth: Vec<f32>
+    priv lows: Vec<f32>
+    priv prior: Vec<f32>
+    priv gain: Vec<f32>
+    priv frame: u64
+    priv window: u64
+}
+
+priv fn cleaner_new() -> Cleaner {
+    let c = Cleaner {
+        smooth: zeros(LONG_BANDS), lows: zeros(LONG_BANDS * FLOOR_WINDOWS), prior: zeros(LONG_BANDS),
+        gain: zeros(LONG_BANDS), frame: 0, window: 0,
+    }
+    cleaner_reset(mut c)
+    c
+}
+
+priv fn cleaner_reset(mut c: Cleaner) {
+    for x in mut c.smooth { x = 0.0 }
+    for x in mut c.prior { x = 1.0 }
+    for x in mut c.gain { x = 1.0 }
+    for x in mut c.lows { x = std.f32.MAX }
+    c.frame = 0
+    c.window = 0
+}
+
+/// Update the noise estimate from `spec` and, when `apply` is set, turn the noisy bands down.
+priv fn clean(mut c: Cleaner, mut spec: [f32], apply: bool) {
+    if c.frame % FLOOR_FRAMES == 0 {
+        c.window = (c.window + 1) % FLOOR_WINDOWS
+        for b in 0..LONG_BANDS { c.lows[b * FLOOR_WINDOWS + c.window] = std.f32.MAX }
+    }
+    for b in 0..LONG_BANDS {
+        let from = LONG_EDGE[b]
+        let to = LONG_EDGE[b + 1]
+        let sum: f32 = 0.0
+        for k in from..to { sum += spec[k] * spec[k] }
+        let width = (to - from).to_f32()
+        let power = sum / width + 0.01
+        // Fall faster than rise, or the short pauses between words end before the floor shows.
+        let gap = power - c.smooth[b]
+        let smooth = if c.frame == 0 { power } else { c.smooth[b] + gap * if gap < 0.0 { FLOOR_FALL } else { 0.25 } }
+        c.smooth[b] = smooth
+        let slot = b * FLOOR_WINDOWS + c.window
+        c.lows[slot] = std.f32.min(c.lows[slot], smooth)
+        let low = std.f32.MAX
+        for w in 0..FLOOR_WINDOWS { low = std.f32.min(low, c.lows[b * FLOOR_WINDOWS + w]) }
+        // The minimum of a jittery estimate sits below the true mean, more so in narrow bands.
+        let floor = low * (1.3 + FLOOR_BIAS / width.sqrt())
+        let seen = power / floor
+        let snr = 0.92 * c.prior[b] + 0.08 * std.f32.max(seen - 1.0, 0.0)
+        let want = std.f32.max(snr / (1.0 + snr), LEAST_GAIN)
+        c.prior[b] = want * want * std.f32.min(seen, 1000.0)
+        // Open fast so word onsets survive, close slowly so the residue does not warble.
+        c.gain[b] += (want - c.gain[b]) * if want > c.gain[b] { 0.8 } else { 0.25 }
+    }
+    c.frame += 1
+    // One window has to pass before the floor means anything.
+    if !apply || c.frame <= FLOOR_FRAMES { return }
+    let b: u64 = 0
+    for k in 0..CODED {
+        while b + 1 < LONG_BANDS && 2 * k >= LONG_EDGE[b + 1] + LONG_EDGE[b + 2] { b += 1 }
+        // Slide between band centres; a stair of gains would ring.
+        let here = LONG_EDGE[b] + LONG_EDGE[b + 1]
+        let g = c.gain[b]
+        if b + 1 < LONG_BANDS && 2 * k > here {
+            let next = LONG_EDGE[b + 1] + LONG_EDGE[b + 2]
+            g += (c.gain[b + 1] - g) * (2 * k - here).to_f32() / (next - here).to_f32()
+        }
+        spec[k] = spec[k] * g
+    }
+}

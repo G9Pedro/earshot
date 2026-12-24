@@ -1,0 +1,102 @@
+namespace murmur
+
+/// A probability anywhere in the coder's legal range, bunched to one side by `skew`.
+priv fn any_prob(mut seed: u32, skew: f32) -> u32 {
+    (tame((noise(mut seed) + 1.0) * 0.5 * skew, 0.0, 1.0) * 32000.0).to_u32() + 384
+}
+
+priv fn any_bit(mut seed: u32, p: u32) -> bool { (noise(mut seed) + 1.0) * 16384.0 >= p.to_f32() }
+
+/// Code a random mix of modelled and plain bits, then read it back.
+priv fn range_round_trip(seed0: u32, count: u64, skew: f32) -> bool {
+    let out = filled(8192, 0u8)
+    let r = range_enc_new(0)
+    let seed = seed0
+    for _ in 0..count {
+        let p = any_prob(mut seed, skew)
+        if noise(mut seed) > 0.8 {
+            range_enc_raw(mut r, mut out, (noise(mut seed).abs() * 65535.0).to_u64(), 16)
+        } else {
+            range_enc_bit(mut r, mut out, p, any_bit(mut seed, p))
+        }
+    }
+    let end = range_enc_finish(mut r, mut out, 0)
+    if r.over { return false }
+    let bytes = out.view_of()[0..end]
+    let d = range_dec_new(bytes, 0)
+    seed = seed0
+    for _ in 0..count {
+        let p = any_prob(mut seed, skew)
+        if noise(mut seed) > 0.8 {
+            let want = (noise(mut seed).abs() * 65535.0).to_u64()
+            if range_dec_raw(mut d, bytes, 16) != want { return false }
+        } else {
+            let want = any_bit(mut seed, p)
+            if range_dec_bit(mut d, bytes, p) != want { return false }
+        }
+    }
+    range_dec_ok(d, bytes)
+}
+
+test "any mix of bits survives the range coder" (seed: u64) {
+    for i in 0..40u64 {
+        let s = (seed * 1000 + i + 1).to_u32()
+        assert range_round_trip(s, i * 37, 1.0)
+        assert range_round_trip(s, i * 37, 0.05)
+        assert range_round_trip(s, i * 37, 20.0)
+    }
+}
+
+test "carries ripple through long runs of 0xFF" {
+    // Always taking the top sliver keeps the code value just under a carry until the odd bit out.
+    for tail in 0..64u64 {
+        let out = filled(4096, 0u8)
+        let r = range_enc_new(0)
+        for i in 0..400u64 { range_enc_bit(mut r, mut out, 32700, i % 64 != tail) }
+        let end = range_enc_finish(mut r, mut out, 0)
+        assert !r.over
+        let bytes = out.view_of()[0..end]
+        let d = range_dec_new(bytes, 0)
+        for i in 0..400u64 { assert range_dec_bit(mut d, bytes, 32700) == (i % 64 != tail) }
+        assert range_dec_ok(d, bytes)
+    }
+}
+
+test "running out of room is reported, not written past" {
+    let out = filled(4, 7u8)
+    let r = range_enc_new(1)
+    for i in 0..100u64 { range_enc_raw(mut r, mut out, i, 8) }
+    assert r.over
+    assert out[0] == 7
+}
+
+/// Round trip one energy set; the models and the predictor must agree on both sides.
+priv fn energies_round_trip(energy: Vec<i64>, short: bool) -> bool {
+    let out = filled(512, 0u8)
+    let model = filled(MODELS, 0u32)
+    models_reset(mut model)
+    let r = range_enc_new(0)
+    enc_energies(mut r, mut out, mut model, energy, short)
+    let end = range_enc_finish(mut r, mut out, 0)
+    let bytes = out.view_of()[0..end]
+    let back = filled(MOST_BANDS, 0i64)
+    models_reset(mut model)
+    let d = range_dec_new(bytes, 0)
+    if r.over || !dec_energies(mut d, bytes, mut model, mut back, short) || !range_dec_ok(d, bytes) { return false }
+    for i in 0..band_count(short) {
+        if back[i] != energy[i] { return false }
+    }
+    true
+}
+
+test "band energies come back exactly, from flat to absurd" (seed: u64) {
+    let s = (seed + 11).to_u32()
+    for reach in [0i64, 2, 9, 39] {
+        for _ in 0..50u64 {
+            let e = filled(MOST_BANDS, 0i64)
+            for x in mut e { x = ((noise(mut s) + 1.0) * 0.5 * (reach + 1).to_f32()).to_i64() }
+            assert energies_round_trip(e, false)
+            assert energies_round_trip(e, true)
+        }
+    }
+}

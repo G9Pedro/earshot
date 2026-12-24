@@ -1,0 +1,60 @@
+namespace murmur
+
+/// Largest error after a trip through the transform alone, for a pattern of block sizes.
+priv fn lap_error(shorts: [bool]) -> f32 {
+    let lap = lap_new()
+    let seed: u32 = 9
+    let x = zeros((shorts.len() + 1) * FRAME)
+    for v in mut x { v = (noise(mut seed) * 32767.0).round() }
+    let y = zeros(x.len())
+    let spec = zeros(FRAME)
+    let part = zeros(LINE)
+    for f in 0..shorts.len() {
+        let at = f * FRAME
+        lap_forward(mut lap, x.view_of()[at..at + LINE], shorts[f], mut spec)
+        for v in mut part { v = 0.0 }
+        lap_inverse(mut lap, spec, shorts[f], mut part)
+        for i in 0..LINE { y[at + i] += part[i] }
+    }
+    let worst: f32 = 0.0
+    // The first lap has no block before it to cancel its alias.
+    for i in OVERLAP..shorts.len() * FRAME { worst = std.f32.max(worst, (x[i] - y[i]).abs()) }
+    worst
+}
+
+test "blocks of every size rebuild full-scale noise to a fraction of one sample unit" {
+    assert lap_error([false, false, false, false]) < 0.1
+    assert lap_error([true, true, true, true]) < 0.1
+    assert lap_error([false, true, false, false, true, true, false, true, false]) < 0.1
+}
+
+test "the fast DCT-IV matches the definition and keeps energy" {
+    let d = dct4_new(SHORT)
+    let seed: u32 = 3
+    let x = zeros(SHORT)
+    for v in mut x { v = noise(mut seed) }
+    let fast = x.clone()
+    dct4_run(mut d, mut fast)
+    let worst: f64 = 0.0
+    let before: f32 = 0.0
+    let after: f32 = 0.0
+    for k in 0..SHORT {
+        let sum: f64 = 0.0
+        for n in 0..SHORT { sum += x[n].to_f64() * (std.f64.PI / 256.0 * (n.to_f64() + 0.5) * (k.to_f64() + 0.5)).cos() }
+        let e = (sum * (2.0f64 / 256.0).sqrt() - fast[k].to_f64()).abs()
+        if e > worst { worst = e }
+        before += x[k] * x[k]
+        after += fast[k] * fast[k]
+    }
+    assert worst < 0.00001
+    assert (before / after - 1.0).abs() < 0.0001
+}
+
+test "the slope is power complementary" {
+    let lap = lap_new()
+    for i in 0..OVERLAP {
+        let a = lap.slope[i]
+        let b = lap.slope[OVERLAP - 1 - i]
+        assert (a * a + b * b - 1.0).abs() < 0.000001
+    }
+}

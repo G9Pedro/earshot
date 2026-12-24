@@ -1,0 +1,108 @@
+/// Bands, their energies, and the step size each one gets. Everything the bit parser depends on is
+/// integer arithmetic, so every platform reads a packet the same way.
+namespace murmur
+
+/// Long-block band edges in bins of 23.4 Hz: roughly Bark-wide, ending at 16 kHz.
+priv const LONG_EDGE: [u64; 22] = [0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 56, 68, 80, 96, 116, 140, 172, 216, 276, 356, 468, 684]
+/// Short-block band edges in bins of 93.75 Hz.
+priv const SHORT_EDGE: [u64; 12] = [0, 2, 4, 6, 8, 12, 17, 24, 35, 54, 89, 171]
+priv const LONG_BANDS: u64 = 21u64
+priv const SHORT_BANDS: u64 = 11u64
+/// Bands in a short frame: every block carries its own set.
+priv const MOST_BANDS: u64 = 44u64
+/// Bins that are ever coded; everything above 16 kHz decodes as silence.
+priv const CODED: u64 = 684u64
+/// Energy indices run from 0 (nothing there) to this, in 3 dB steps.
+priv const TOP_ENERGY: i64 = 39i64
+
+/// Where one band's bins sit in the shared spectrum layout.
+@derive(Copy)
+priv struct Span {
+    priv from: u64
+    priv to: u64
+    priv stride: u64
+    priv width: u64
+}
+
+/// How many energies a frame carries.
+@inline
+priv fn band_count(short: bool) -> u64 { if short { MOST_BANDS } else { LONG_BANDS } }
+
+/// The bins of band `i`.
+@inline
+priv fn band_span(short: bool, i: u64) -> Span {
+    if short {
+        let block = i / SHORT_BANDS
+        let b = i % SHORT_BANDS
+        let from = SHORT_EDGE[b]
+        let to = SHORT_EDGE[b + 1]
+        Span { from: from * 4 + block, to: to * 4 + block, stride: 4, width: to - from }
+    } else {
+        let from = LONG_EDGE[i]
+        let to = LONG_EDGE[i + 1]
+        Span { from, to, stride: 1, width: to - from }
+    }
+}
+
+/// Measure every band as a rounded base-2 log of its mean power.
+priv fn measure(spec: [f32], short: bool, mut energy: [i64]) {
+    for i in 0..band_count(short) {
+        let s = band_span(short, i)
+        let sum: f32 = 0.0
+        let k = s.from
+        while k < s.to {
+            sum += spec[k] * spec[k]
+            k += s.stride
+        }
+        let mean = sum / s.width.to_f32()
+        energy[i] = if mean < 1.0 { 0 } else { std.num.min((mean.log2() + 0.5).floor().to_i64(), TOP_ENERGY) }
+    }
+}
+
+/// Guess energy `i` from the ones already known.
+priv fn predict(energy: [i64], short: bool, i: u64) -> i64 {
+    let sum: i64 = 0
+    if short && i >= SHORT_BANDS {
+        let b = i % SHORT_BANDS
+        let w = SHORT_NEXT[b]
+        sum = w[0] * energy[i - SHORT_BANDS]
+        if b > 0 { sum += w[1] * energy[i - 1] + w[2] * energy[i - SHORT_BANDS - 1] }
+    } else {
+        let w = if short { SHORT_FIRST[i] } else { LONG_FIRST[i] }
+        sum = w[2] * 256
+        if i > 0 { sum += w[0] * energy[i - 1] + w[1] * energy[if i > 1 { i - 2 } else { 0 }] }
+    }
+    std.num.clamp((sum + 128) >> 8, 0, TOP_ENERGY)
+}
+
+/// Context slot of the energy models for band `i`.
+@inline
+priv fn energy_slot(short: bool, i: u64) -> u64 {
+    if !short { return i * ENERGY_FLAGS }
+    let row = if i < SHORT_BANDS { LONG_BANDS + i } else { LONG_BANDS + SHORT_BANDS + i % SHORT_BANDS }
+    row * ENERGY_FLAGS
+}
+
+/// Step size of every band in eighths of a doubling. Louder bands get coarser steps, but by less
+/// than their level, which is roughly how hearing masks.
+priv fn steps(energy: [i64], short: bool, global: i64, mut step: [i64]) {
+    let row = if short { SHORT_BANDS } else { LONG_BANDS }
+    for i in 0..band_count(short) {
+        let b = i % row
+        let own = energy[i]
+        let below = if b > 0 { energy[i - 1] } else { own }
+        let above = if b + 1 < row { energy[i + 1] } else { own }
+        // A much louder neighbour hides noise here too.
+        let level = std.num.max(own, std.num.max(below, above) - SPREAD)
+        let tilt = if short { SHORT_TILT[b] } else { LONG_TILT[b] }
+        step[i] = std.num.max(STEP_FLOOR, global + STEP_BASE + ((MASK_SLOPE * 4 * level) >> 8) + tilt)
+    }
+}
+
+/// How far a band's level stands above its step, in eighths of a doubling.
+@inline
+priv fn headroom(energy: i64, step: i64) -> i64 { 4 * energy - step }
+
+/// Whether a band is worth coding bin by bin. The rest is noise at the right level.
+@inline
+priv fn coded(energy: i64, step: i64) -> bool { energy > 0 && headroom(energy, step) >= CODE_ABOVE }

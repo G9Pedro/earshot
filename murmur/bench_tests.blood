@@ -1,0 +1,62 @@
+namespace murmur
+
+/// One frame of speech-like sound through the encoder at 88 bytes.
+pub fn bench_encode(mut b: std.perf.Bencher) -> u64 {
+    let pcm = talk(64, 120.0)
+    let enc = Encoder.new()
+    let packet = filled(MAX_PACKET, 0u8)
+    let f: u64 = 0
+    let acc: u64 = 0
+    while b.step() {
+        acc += enc.encode(pcm.view_of()[f * FRAME..(f + 1) * FRAME], 88, mut packet)
+        f = (f + 1) % 64
+    }
+    acc
+}
+
+/// One packet of speech-like sound through the decoder.
+pub fn bench_decode(mut b: std.perf.Bencher) -> u64 {
+    let packets = trip(talk(64, 120.0), 88, true).packets
+    let dec = Decoder.new()
+    let out = hush(FRAME)
+    let f: u64 = 0
+    let acc: u64 = 0
+    while b.step() {
+        if dec.decode(packets[f], mut out) { acc += 1 }
+        f = (f + 1) % 64
+    }
+    acc
+}
+
+/// One frame through the microphone chain and then the muffle.
+pub fn bench_voice(mut b: std.perf.Bencher) -> u64 {
+    let source = talk(64, 120.0)
+    let v = hush(FRAME)
+    let mic = MicChain.new()
+    let wall = Muffle.new()
+    let f: u64 = 0
+    let acc: u64 = 0
+    while b.step() {
+        // Fresh sound every time; working on the last result would fade into silence.
+        for i in 0..FRAME { v[i] = source[f * FRAME + i] }
+        let level = mic.process(mut v, MicConfig { gain_db: 0.0, auto_gain: true, gate_db: -50.0 })
+        wall.process(mut v, 0.8)
+        if level.speaking { acc += 1 }
+        f = (f + 1) % 64
+    }
+    acc
+}
+
+/// The same chain on a muted microphone, where a careless filter falls into denormals.
+pub fn bench_voice_muted(mut b: std.perf.Bencher) -> u64 {
+    let v = talk(1, 120.0)
+    let mic = MicChain.new()
+    let wall = Muffle.new()
+    let acc: u64 = 0
+    while b.step() {
+        if mic.process(mut v, MicConfig { gain_db: 0.0, auto_gain: true, gate_db: -50.0 }).speaking { acc += 1 }
+        wall.process(mut v, 0.8)
+        for x in mut v { x = 0 }
+    }
+    acc
+}

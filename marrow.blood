@@ -1,0 +1,11 @@
+Mod {
+    id: "earshot"
+    name: "Earshot"
+    version: "0.1.0"
+    side: .Both
+    sdk: "^0.3.2"
+    mc: ["26.4.1"]
+    caps: [.Hud, .Input, .Net, .WorldRead, .Save, .Audio, .Mic, .Render]
+    hooks: [.Init, .Shutdown, .ServerTick, .ClientTick, .NetC2s, .FrameBegin, .Hud2d, .ConfigReload]
+    deps: []
+}

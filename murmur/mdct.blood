@@ -1,0 +1,209 @@
+/// The lapped transform: a DCT-IV through a half-length complex FFT, and the 256-sample fold that
+/// both block sizes share so any long or short frame can follow any other.
+namespace murmur
+
+/// Samples two neighbouring blocks share.
+priv const OVERLAP: u64 = 256u64
+priv const HALF_LAP: u64 = 128u64
+priv const SHORT: u64 = 256u64
+priv const SHORTS: u64 = 4u64
+
+/// Tables and scratch for an orthonormal DCT-IV of one power-of-two length.
+priv struct Dct4 {
+    priv n: u64
+    priv turn_re: Vec<f32>
+    priv turn_im: Vec<f32>
+    // Stage twiddles laid end to end: the stage with half-width h starts at h - 1.
+    priv root_re: Vec<f32>
+    priv root_im: Vec<f32>
+    priv rev: Vec<u32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+}
+
+/// Build the tables for length `n`.
+priv fn dct4_new(n: u64) -> Dct4 {
+    let m = n / 2
+    let turn_re = Vec.with_capacity<f32>(m)
+    let turn_im = Vec.with_capacity<f32>(m)
+    let rev = Vec.with_capacity<u32>(m)
+    // Half of the orthonormal scale sits in each of the two turns.
+    let scale = (2.0f64 / n.to_f64()).sqrt().sqrt()
+    let j: u64 = 0
+    for i in 0..m {
+        let a = std.f64.PI * (i.to_f64() + 0.125) / n.to_f64()
+        turn_re.push((a.cos() * scale).to_f32())
+        turn_im.push((-a.sin() * scale).to_f32())
+        rev.push(j.to_u32())
+        let bit = m >> 1
+        while bit > 0 && (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j | bit
+    }
+    let root_re = Vec.with_capacity<f32>(m)
+    let root_im = Vec.with_capacity<f32>(m)
+    let h: u64 = 1
+    while h < m {
+        for k in 0..h {
+            let a = std.f64.PI * k.to_f64() / h.to_f64()
+            root_re.push(a.cos().to_f32())
+            root_im.push((-a.sin()).to_f32())
+        }
+        h = h * 2
+    }
+    Dct4 { n, turn_re, turn_im, root_re, root_im, rev, re: zeros(m), im: zeros(m) }
+}
+
+/// A vector of `n` zero samples.
+priv fn zeros(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+@inline
+priv fn fft_stage(mut re: [f32], mut im: [f32], wr: [f32], wi: [f32], h: u64) {
+    let m = re.len()
+    let base: u64 = 0
+    while base < m {
+        let k: u64 = 0
+        if h >= 8 {
+            while k < h {
+                let a = base + k
+                let b = a + h
+                let cr = std.simd.f32x8.load_slice(wr, k)
+                let ci = std.simd.f32x8.load_slice(wi, k)
+                let br = std.simd.f32x8.load_slice(re, b)
+                let bi = std.simd.f32x8.load_slice(im, b)
+                let ar = std.simd.f32x8.load_slice(re, a)
+                let ai = std.simd.f32x8.load_slice(im, a)
+                let tr = br.mul(cr).sub(bi.mul(ci))
+                let ti = br.mul(ci).add(bi.mul(cr))
+                std.simd.f32x8.store_slice(ar.add(tr), mut re, a)
+                std.simd.f32x8.store_slice(ai.add(ti), mut im, a)
+                std.simd.f32x8.store_slice(ar.sub(tr), mut re, b)
+                std.simd.f32x8.store_slice(ai.sub(ti), mut im, b)
+                k += 8
+            }
+        } else {
+            while k < h {
+                let a = base + k
+                let b = a + h
+                let tr = re[b] * wr[k] - im[b] * wi[k]
+                let ti = re[b] * wi[k] + im[b] * wr[k]
+                re[b] = re[a] - tr
+                im[b] = im[a] - ti
+                re[a] = re[a] + tr
+                im[a] = im[a] + ti
+                k += 1
+            }
+        }
+        base += h * 2
+    }
+}
+
+/// Transform `x[0..n]` in place. The DCT-IV is its own inverse, so this runs both directions.
+priv fn dct4_run(mut d: Dct4, mut x: [f32]) {
+    let n = d.n
+    let m = n / 2
+    for i in 0..m {
+        let a = x[2 * i]
+        let b = x[n - 1 - 2 * i]
+        let c = d.turn_re[i]
+        let s = d.turn_im[i]
+        let t = d.rev[i].to_u64()
+        d.re[t] = a * c - b * s
+        d.im[t] = a * s + b * c
+    }
+    let h: u64 = 1
+    while h < m {
+        fft_stage(mut d.re, mut d.im, d.root_re[h - 1..2 * h - 1], d.root_im[h - 1..2 * h - 1], h)
+        h = h * 2
+    }
+    for k in 0..m {
+        let a = d.re[k]
+        let b = d.im[k]
+        let c = d.turn_re[k]
+        let s = d.turn_im[k]
+        x[2 * k] = a * c - b * s
+        x[n - 1 - 2 * k] = -(a * s + b * c)
+    }
+}
+
+/// The transform pair with every buffer it needs, so a frame costs no allocation.
+priv struct Lap {
+    priv long: Dct4
+    priv short: Dct4
+    // Rising half of the power-complementary Vorbis slope.
+    priv slope: Vec<f32>
+    priv line: Vec<f32>
+    priv part: Vec<f32>
+}
+
+/// Build the tables for both block sizes.
+priv fn lap_new() -> Lap {
+    let slope = Vec.with_capacity<f32>(OVERLAP)
+    for i in 0..OVERLAP {
+        let s = (std.f64.PI * (i.to_f64() + 0.5) / (2 * OVERLAP).to_f64()).sin()
+        slope.push((std.f64.PI * 0.5 * s * s).sin().to_f32())
+    }
+    Lap { long: dct4_new(FRAME), short: dct4_new(SHORT), slope, line: zeros(FRAME), part: zeros(SHORT) }
+}
+
+/// Window and fold `n` samples around the two lap centres of `x[at..at + n + 256]` into `u[0..n]`.
+priv fn fold(x: [f32], at: u64, slope: [f32], mut u: [f32], n: u64) {
+    for i in HALF_LAP..n - HALF_LAP { u[i] = x[at + HALF_LAP + i] }
+    for i in 0..HALF_LAP {
+        let near = slope[HALF_LAP + i]
+        let far = slope[HALF_LAP - 1 - i]
+        u[i] = near * x[at + HALF_LAP + i] + far * x[at + HALF_LAP - 1 - i]
+        u[n - 1 - i] = near * x[at + HALF_LAP + n - 1 - i] - far * x[at + HALF_LAP + n + i]
+    }
+}
+
+/// Undo [[fold]], adding into `y[at..at + n + 256]`.
+priv fn unfold(mut y: [f32], at: u64, slope: [f32], u: [f32], n: u64) {
+    for i in HALF_LAP..n - HALF_LAP { y[at + HALF_LAP + i] += u[i] }
+    for i in 0..HALF_LAP {
+        let near = slope[HALF_LAP + i]
+        let far = slope[HALF_LAP - 1 - i]
+        let a = u[i]
+        let b = u[n - 1 - i]
+        y[at + HALF_LAP + i] += near * a
+        y[at + HALF_LAP - 1 - i] += far * a
+        y[at + HALF_LAP + n - 1 - i] += near * b
+        y[at + HALF_LAP + n + i] -= far * b
+    }
+}
+
+/// Spectrum of `x[0..1280]`. Short blocks interleave: bin `k` of block `j` lands at `4k + j`, so a
+/// position means the same frequency in both layouts.
+priv fn lap_forward(mut lap: Lap, x: [f32], short: bool, mut spec: [f32]) {
+    if short {
+        for j in 0..SHORTS {
+            fold(x, j * SHORT, lap.slope, mut lap.part, SHORT)
+            dct4_run(mut lap.short, mut lap.part)
+            for k in 0..SHORT { spec[4 * k + j] = lap.part[k] }
+        }
+    } else {
+        fold(x, 0, lap.slope, mut spec, FRAME)
+        dct4_run(mut lap.long, mut spec)
+    }
+}
+
+/// Inverse of [[lap_forward]], added into `y[0..1280]`.
+priv fn lap_inverse(mut lap: Lap, spec: [f32], short: bool, mut y: [f32]) {
+    if short {
+        for j in 0..SHORTS {
+            for k in 0..SHORT { lap.part[k] = spec[4 * k + j] }
+            dct4_run(mut lap.short, mut lap.part)
+            unfold(mut y, j * SHORT, lap.slope, lap.part, SHORT)
+        }
+    } else {
+        for i in 0..FRAME { lap.line[i] = spec[i] }
+        dct4_run(mut lap.long, mut lap.line)
+        unfold(mut y, 0, lap.slope, lap.line, FRAME)
+    }
+}

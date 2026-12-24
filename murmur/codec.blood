@@ -1,0 +1,358 @@
+/// `murmur`: a voice codec for 48 kHz mono speech at around 33 kbps. A frame is 1024 samples and
+/// its packet stands alone; only the 256-sample lap joins it to its neighbours, so a listener can
+/// tune in at any packet and a lost one costs nothing after it.
+namespace murmur
+
+/// Samples per second, in and out.
+pub const RATE: u32 = 48000u32
+/// Samples per frame (21.33 ms).
+pub const FRAME: u64 = 1024u64
+/// Largest packet the encoder writes and the decoder accepts.
+pub const MAX_PACKET: u64 = 200u64
+/// Smallest byte budget [[Encoder.encode]] accepts.
+pub const MIN_BUDGET: u64 = 40u64
+
+priv const VERSION: u8 = 1u8
+priv const FLAG_SHORT: u8 = 1u8
+priv const FLAG_SILENT: u8 = 2u8
+priv const LINE: u64 = 1280u64
+priv const GLOBAL_BITS: u64 = 7u64
+priv const GLOBAL_TOP: i64 = 127i64
+
+/// Turns frames of samples into packets. All scratch lives inside, so encoding allocates nothing.
+pub struct Encoder {
+    priv lap: Lap
+    priv line: Vec<f32>
+    priv spec: Vec<f32>
+    priv level: Vec<i32>
+    priv energy: Vec<i64>
+    priv step: Vec<i64>
+    priv model: Vec<u32>
+    priv start: Vec<u32>
+    priv cost: Vec<f32>
+    // Loudness of the last ten 64-sample slices before this frame, oldest first.
+    priv recent: Vec<f32>
+    priv edge: f32
+    priv cleaner: Cleaner
+    priv denoise: bool
+}
+
+priv fn filled<T: std.Copy>(n: u64, x: T) -> Vec<T> {
+    let v = Vec.with_capacity<T>(n)
+    for _ in 0..n { v.push(x.clone()) }
+    v
+}
+
+/// An encoder at rest. This is the only call that allocates.
+pub fn Encoder.new() -> Encoder {
+    Encoder {
+        lap: lap_new(), line: zeros(LINE), spec: zeros(FRAME), level: filled(FRAME, 0i32), energy: filled(MOST_BANDS, 0i64),
+        step: filled(MOST_BANDS, 0i64), model: filled(MODELS, 0u32), start: filled(MODELS, 0u32), cost: cost_table(), recent: zeros(RECENT),
+        edge: 0.0, cleaner: cleaner_new(), denoise: false,
+    }
+}
+
+/// Turn background noise suppression on or off.
+pub fn Encoder.set_denoise(mut enc: Encoder, on: bool) { enc.denoise = on }
+
+/// Forget all sound heard so far, as if new. The denoise switch stays as it was.
+pub fn Encoder.reset(mut enc: Encoder) {
+    for x in mut enc.line { x = 0.0 }
+    for x in mut enc.recent { x = 0.0 }
+    enc.edge = 0.0
+    cleaner_reset(mut enc.cleaner)
+}
+
+/// Encode one frame into `out` using at most `max_bytes`, and return the bytes written. Quiet or
+/// simple frames come out smaller. Returns 0, leaving the encoder as it was, unless `pcm` is
+/// [[FRAME]] long, `max_bytes` is at least [[MIN_BUDGET]] and `out` has room for the budget.
+/// Budgets above [[MAX_PACKET]] count as [[MAX_PACKET]].
+pub fn Encoder.encode(mut enc: Encoder, pcm: [i16], max_bytes: u64, mut out: [u8]) -> u64 {
+    let budget = std.num.min(max_bytes, MAX_PACKET)
+    if pcm.len() != FRAME || budget < MIN_BUDGET || out.len() < budget { return 0 }
+    encode_frame(mut enc, pcm, budget, true, mut out)
+}
+
+/// The body of [[Encoder.encode]]. Tests switch short blocks off to measure what they are worth.
+priv fn encode_frame(mut enc: Encoder, pcm: [i16], budget: u64, allow_short: bool, mut out: [u8]) -> u64 {
+    for i in 0..OVERLAP { enc.line[i] = enc.line[FRAME + i] }
+    for i in 0..FRAME { enc.line[OVERLAP + i] = pcm[i].to_f32() }
+
+    let short = find_attack(mut enc.recent, mut enc.edge, enc.line) && allow_short
+    lap_forward(mut enc.lap, enc.line, short, mut enc.spec)
+    if enc.denoise { clean(mut enc.cleaner, mut enc.spec, true) }
+    measure(enc.spec, short, mut enc.energy)
+    let loudest: i64 = 0
+    for i in 0..band_count(short) { loudest = std.num.max(loudest, enc.energy[i]) }
+    if loudest == 0 {
+        out[0] = (VERSION << 4) | FLAG_SILENT
+        return 1
+    }
+    let size = fit(mut enc, short, budget, mut out)
+    if size > 0 { return size }
+
+    // Only hostile spectra get here: their energies alone overflow a tiny budget. Long blocks
+    // carry half as many energies, and ironing out the jumps between bands always ends in a fit.
+    if short {
+        lap_forward(mut enc.lap, enc.line, false, mut enc.spec)
+        measure(enc.spec, false, mut enc.energy)
+        size = fit(mut enc, false, budget, mut out)
+    }
+    if size > 0 { size } else { iron(mut enc, budget, mut out) }
+}
+
+/// Flatten long-block energies step by step until the frame fits.
+priv fn iron(mut enc: Encoder, budget: u64, mut out: [u8]) -> u64 {
+    let size: u64 = 0
+    let jump: i64 = 8
+    while size == 0 && jump >= 0 {
+        for i in 1..LONG_BANDS { enc.energy[i] = std.num.min(enc.energy[i], enc.energy[i - 1] + jump) }
+        for i in 1..LONG_BANDS {
+            let b = LONG_BANDS - 1 - i
+            enc.energy[b] = std.num.min(enc.energy[b], enc.energy[b + 1] + jump)
+        }
+        size = fit(mut enc, false, budget, mut out)
+        jump -= 2
+    }
+    size
+}
+
+/// Find the finest global step whose packet fits, leave that packet in `out`, return its size.
+/// Zero when even the coarsest step does not fit.
+priv fn fit(mut e: Encoder, short: bool, budget: u64, mut out: [u8]) -> u64 {
+    out[0] = (VERSION << 4) | if short { FLAG_SHORT } else { 0u8 }
+    models_reset(mut e.start)
+    let head = range_enc_new(1)
+    enc_energies(mut head, mut out[0..budget], mut e.start, e.energy, short)
+    if head.over { return 0 }
+    let low: i64 = finest(budget)
+    let high: i64 = GLOBAL_TOP
+    let best: i64 = -1
+    let last: i64 = -1
+    let size: u64 = 0
+    while low <= high {
+        let mid = (low + high) >> 1
+        let n = attempt(mut e, head, short, mid, budget, mut out)
+        last = mid
+        if n > 0 {
+            best = mid
+            size = n
+            high = mid - 1
+        } else {
+            low = mid + 1
+        }
+    }
+    if best >= 0 && best != last { size = attempt(mut e, head, short, best, budget, mut out) }
+    size
+}
+
+/// Finest step the encoder may pick. Smaller budgets stop earlier, which is what makes easy frames
+/// cheap instead of polishing them past what anyone hears.
+priv fn finest(budget: u64) -> i64 { std.num.max(0, FINEST_88 + (88 - budget.to_i64()) / 4) }
+
+/// Quantize and code the frame at one global step. Returns the packet size, or 0 if it overflows.
+priv fn attempt(mut e: Encoder, head: RangeEnc, short: bool, global: i64, budget: u64, mut out: [u8]) -> u64 {
+    steps(e.energy, short, global, mut e.step)
+    for i in 0..MODELS { e.model[i] = e.start[i] }
+    // Bytes the snapshot already wrote are final, so every attempt can overwrite the rest.
+    let r = head
+    range_enc_raw(mut r, mut out[0..budget], global.to_u64(), GLOBAL_BITS)
+    enc_levels(mut r, mut out[0..budget], mut e.model, e.cost, e.spec, mut e.level, e.energy, e.step, short)
+    let size = range_enc_finish(mut r, mut out[0..budget], 1)
+    if r.over { 0 } else { size }
+}
+
+priv const SLICE: u64 = 64u64
+priv const RECENT: u64 = 10u64
+
+/// Whether sound jumps up inside this frame. Each 64-sample slice is held against the loudest of
+/// the ten before it (13 ms), which spans a pitch period of all but the deepest voices, so
+/// ordinary voiced pulses do not count as attacks.
+priv fn find_attack(mut recent: Vec<f32>, mut edge: f32, line: [f32]) -> bool {
+    let found = false
+    // Slices of the shared lap were judged with the frame before.
+    for s in 4u64..20 {
+        let sum: f32 = 0.0
+        let last = edge
+        for i in s * SLICE..(s + 1) * SLICE {
+            let x = line[i]
+            let v = x - 0.95 * last
+            last = x
+            sum += v * v
+        }
+        edge = last
+        let loudest: f32 = QUIET_SLICE
+        for x in recent { loudest = std.f32.max(loudest, x) }
+        // At the very ends of the frame the laps already hold the spread in, and long blocks code better.
+        if s > 4 && s < 19 && sum > ATTACK * loudest { found = true }
+        for i in 1..RECENT { recent[i - 1] = recent[i] }
+        recent[RECENT - 1] = sum
+    }
+    found
+}
+
+/// Turns packets back into sound, one decoder per speaker.
+pub struct Decoder {
+    priv lap: Lap
+    priv line: Vec<f32>
+    // Spectrum being built, and the last good one that concealment repeats.
+    priv work: Vec<f32>
+    priv last: Vec<f32>
+    priv work_short: bool
+    priv last_short: bool
+    priv lost: u64
+    priv seed: u32
+    priv level: Vec<i32>
+    priv energy: Vec<i64>
+    priv step: Vec<i64>
+    priv model: Vec<u32>
+}
+
+/// A decoder at rest. This is the only call that allocates.
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        lap: lap_new(), line: zeros(LINE), work: zeros(FRAME), last: zeros(FRAME), work_short: false, last_short: false,
+        lost: 0, seed: 1, level: filled(FRAME, 0i32), energy: filled(MOST_BANDS, 0i64), step: filled(MOST_BANDS, 0i64),
+        model: filled(MODELS, 0u32),
+    }
+}
+
+/// Forget the speaker, as if new.
+pub fn Decoder.reset(mut dec: Decoder) {
+    for x in mut dec.line { x = 0.0 }
+    for x in mut dec.last { x = 0.0 }
+    dec.last_short = false
+    dec.lost = 0
+    dec.seed = 1
+}
+
+/// Decode one packet into `out`, which must be [[FRAME]] long. Any bytes at all are safe. Returns
+/// false for a malformed packet, and then `out` holds what [[Decoder.conceal]] would have made.
+/// A wrong `out` length also returns false, and only silences `out`.
+pub fn Decoder.decode(mut dec: Decoder, packet: [u8], mut out: [i16]) -> bool {
+    if out.len() != FRAME {
+        for x in mut out { x = 0 }
+        return false
+    }
+    if !parse(mut dec, packet) {
+        dec.conceal(mut out)
+        return false
+    }
+    std.mem.swap(mut dec.work, mut dec.last)
+    dec.last_short = dec.work_short
+    dec.lost = 0
+    dec.seed = packet_seed(packet)
+    render(mut dec.lap, mut dec.line, dec.last, dec.last_short, mut out)
+    true
+}
+
+/// Fill in for a packet that never came: the last spectrum again, quieter each time and with
+/// shuffled signs so it does not buzz. Silent after five in a row.
+pub fn Decoder.conceal(mut dec: Decoder, mut out: [i16]) {
+    if out.len() != FRAME {
+        for x in mut out { x = 0 }
+        return
+    }
+    let gain: f32 = if dec.lost < FADE.len() { FADE[dec.lost] } else { 0.0 }
+    let seed = dec.seed
+    for i in 0..FRAME {
+        let v = dec.last[i] * gain
+        dec.work[i] = if noise(mut seed) < 0.0 { -v } else { v }
+    }
+    dec.seed = seed
+    dec.lost += 1
+    render(mut dec.lap, mut dec.line, dec.work, dec.last_short, mut out)
+}
+
+priv const FADE: [f32; 5] = [0.85, 0.6, 0.36, 0.18, 0.06]
+
+/// Read a packet into `work`. Nothing a listener hears changes unless this returns true.
+priv fn parse(mut d: Decoder, packet: [u8]) -> bool {
+    if packet.len() == 0 || packet.len() > MAX_PACKET { return false }
+    let head = packet[0]
+    if (head >> 4) != VERSION { return false }
+    let flags = head & 15
+    if flags == FLAG_SILENT {
+        for x in mut d.work { x = 0.0 }
+        d.work_short = false
+        return packet.len() == 1
+    }
+    if flags > FLAG_SHORT { return false }
+    let short = flags == FLAG_SHORT
+    models_reset(mut d.model)
+    let r = range_dec_new(packet, 1)
+    if !dec_energies(mut r, packet, mut d.model, mut d.energy, short) { return false }
+    let global = range_dec_raw(mut r, packet, GLOBAL_BITS).to_i64()
+    steps(d.energy, short, global, mut d.step)
+    for x in mut d.level { x = 0 }
+    dec_levels(mut r, packet, mut d.model, mut d.level, d.energy, d.step, short)
+    if !range_dec_ok(r, packet) { return false }
+    rebuild(d.level, d.energy, d.step, short, packet_seed(packet), mut d.work)
+    d.work_short = short
+    true
+}
+
+/// Seed from the packet's own bytes, so the noise in a frame never depends on what came before it.
+@overflow(wrap)
+priv fn packet_seed(packet: [u8]) -> u32 {
+    let h: u32 = 2166136261
+    for b in packet { h = (h ^ b.to_u32()) * 16777619 }
+    h
+}
+
+/// Next uniform value in [-1, 1).
+@inline
+@overflow(wrap)
+priv fn noise(mut seed: u32) -> f32 {
+    seed = seed * 1664525 + 1013904223
+    seed.to_i32().to_f32() * 4.6566128731e-10
+}
+
+/// Turn levels back into a spectrum. Zeroed bins get noise that tops the band up to the energy it
+/// had, held under what a zero could really have hidden.
+priv fn rebuild(level: [i32], energy: [i64], step: [i64], short: bool, from_seed: u32, mut spec: [f32]) {
+    for x in mut spec { x = 0.0 }
+    let seed = from_seed
+    for i in 0..band_count(short) {
+        if energy[i] == 0 { continue }
+        let s = band_span(short, i)
+        let size = (step[i].to_f32() * 0.125).exp2()
+        let target = s.width.to_f32() * energy[i].to_f32().exp2()
+        let fill: f32 = 0.0
+        if coded(energy[i], step[i]) {
+            let got: f32 = 0.0
+            let gaps: f32 = 0.0
+            let k = s.from
+            while k < s.to {
+                let m = level[k].abs()
+                if m == 0 {
+                    gaps += 1.0
+                } else {
+                    let v = m.to_f32() * size
+                    got += v * v
+                    spec[k] = if level[k] < 0 { -v } else { v }
+                }
+                k += s.stride
+            }
+            if gaps == 0.0 { continue }
+            fill = std.f32.min((std.f32.max(target - got, 0.0) / gaps).sqrt(), FILL_CAP * size)
+        } else {
+            fill = (energy[i].to_f32() * 0.5).exp2() * FILL_OPEN
+        }
+        // A uniform value has a third of the power of its peak.
+        fill = fill * 1.7320508
+        let k = s.from
+        while k < s.to {
+            if level[k] == 0 { spec[k] = noise(mut seed) * fill }
+            k += s.stride
+        }
+    }
+}
+
+/// Lap a spectrum onto the tail of the frame before and write out what is finished.
+priv fn render(mut lap: Lap, mut line: Vec<f32>, spec: [f32], short: bool, mut out: [i16]) {
+    for i in 0..OVERLAP { line[i] = line[FRAME + i] }
+    for i in OVERLAP..LINE { line[i] = 0.0 }
+    lap_inverse(mut lap, spec, short, mut line)
+    for i in 0..FRAME { out[i] = to_pcm(line[i]) }
+}

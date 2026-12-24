@@ -1,0 +1,184 @@
+/// What earshot's client and server say to each other. Every message is one `marrow.Net` packet.
+namespace earshot
+
+/// Bumped whenever a message changes shape. Mismatched sides stay silent and say why.
+pub const PROTOCOL: u8 = 1u8
+/// Channel for everything a client sends.
+pub const CHANNEL_UP: str = "earshot:up"
+/// Channel for everything the server sends.
+pub const CHANNEL_DOWN: str = "earshot:down"
+
+/// Client to server: "I speak this protocol". Repeated until answered.
+pub const MSG_HELLO: u8 = 1u8
+/// One frame of voice, in either direction.
+pub const MSG_VOICE: u8 = 2u8
+/// Server to client: the answer to a hello, with the ranges in force.
+pub const MSG_WELCOME: u8 = 3u8
+
+/// Bytes before the sound in a client's voice message: type, flags, sequence.
+pub const UP_HEADER: u64 = 4u64
+/// Bytes before the sound in a relayed voice message: type, flags, sequence, speaker, position.
+pub const DOWN_HEADER: u64 = 20u64
+/// Bytes in a welcome.
+pub const WELCOME_BYTES: u64 = 6u64
+/// Largest message either side accepts.
+pub const MAX_MESSAGE: u64 = DOWN_HEADER + murmur.MAX_PACKET
+
+/// Set on the last frame before the speaker goes quiet, so the listener does not wait for more.
+pub const FLAG_LAST: u8 = 4u8
+
+/// How loudly someone speaks, which decides how far they carry.
+@derive(Copy, Eq)
+pub enum Loudness {
+    /// For the person next to you.
+    Whisper,
+    /// Ordinary talking.
+    Normal,
+    /// Across a field.
+    Shout,
+}
+
+/// Wire value of a loudness, in the low two bits of the flags.
+pub fn Loudness.to_bits(l: Loudness) -> u8 {
+    match l { .Whisper => 0u8, .Normal => 1u8, .Shout => 2u8 }
+}
+
+/// Loudness from a flags byte; the spare value counts as normal.
+pub fn loudness_from_flags(flags: u8) -> Loudness {
+    match flags & 3u8 { 0u8 => .Whisper, 2u8 => .Shout, _ => .Normal }
+}
+
+/// How far each loudness carries, in blocks. The server decides these.
+@derive(Copy, Eq)
+pub struct Ranges {
+    /// Reach of a whisper.
+    pub whisper: u8
+    /// Reach of ordinary talking.
+    pub normal: u8
+    /// Reach of a shout.
+    pub shout: u8
+}
+
+/// Defaults that suit survival: a room, a base, a valley.
+pub fn Ranges.new() -> Ranges { Ranges { whisper: 8u8, normal: 32u8, shout: 80u8 } }
+
+/// Reach of `l` in blocks.
+pub fn Ranges.of(r: Ranges, l: Loudness) -> f32 {
+    let blocks: u8 = match l { .Whisper => r.whisper, .Normal => r.normal, .Shout => r.shout }
+    blocks.to_f32()
+}
+
+/// Header of a relayed voice message.
+@derive(Copy)
+pub struct Heard {
+    /// Entity id of the speaker, filled in by the server so it cannot be forged.
+    pub speaker: u32
+    /// Loudness in force when it was said.
+    pub loudness: Loudness
+    /// Whether the speaker went quiet after this frame.
+    pub last: bool
+    /// Counts frames, wrapping, so gaps show.
+    pub seq: u16
+    /// Where the speaker's mouth was, to a sixteenth of a block.
+    pub pos: marrow.Vec3d
+}
+
+/// Copies `src` into `out` from `at` on.
+pub fn put_bytes(mut out: [u8], at: u64, src: [u8]) {
+    for i in 0u64..src.len() { out[at + i] = src[i] }
+}
+
+@inline
+priv fn put_u16(mut out: [u8], at: u64, v: u16) {
+    out[at] = (v & 0xFFu16).to_u8()
+    out[at + 1u64] = (v >> 8u16).to_u8()
+}
+
+@inline
+priv fn get_u16(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16) }
+
+priv fn put_u32(mut out: [u8], at: u64, v: u32) {
+    put_u16(mut out, at, (v & 0xFFFFu32).to_u16())
+    put_u16(mut out, at + 2u64, (v >> 16u32).to_u16())
+}
+
+priv fn get_u32(b: [u8], at: u64) -> u32 { get_u16(b, at).to_u32() | (get_u16(b, at + 2u64).to_u32() << 16u32) }
+
+// Sixteenths of a block, biased so the whole 30-million-block world fits an unsigned word.
+priv const COORD_BIAS: f64 = 1073741824.0f64
+
+priv fn put_coord(mut out: [u8], at: u64, v: f64) {
+    // The cast saturates and turns NaN into zero, so any position is safe to send.
+    put_u32(mut out, at, (v * 16.0f64 + COORD_BIAS + 0.5f64).floor().to_u32())
+}
+
+priv fn get_coord(b: [u8], at: u64) -> f64 { (get_u32(b, at).to_f64() - COORD_BIAS) / 16.0f64 }
+
+/// Writes a hello and returns its length.
+pub fn write_hello(mut out: [u8]) -> u64 {
+    out[0u64] = MSG_HELLO
+    out[1u64] = PROTOCOL
+    2u64
+}
+
+/// Writes a welcome and returns its length. `company` says whether anyone else is on the server.
+pub fn write_welcome(mut out: [u8], r: Ranges, company: bool) -> u64 {
+    out[0u64] = MSG_WELCOME
+    out[1u64] = PROTOCOL
+    out[2u64] = r.whisper
+    out[3u64] = r.normal
+    out[4u64] = r.shout
+    out[5u64] = if company { 1u8 } else { 0u8 }
+    WELCOME_BYTES
+}
+
+/// Ranges from a welcome that matches this protocol, and whether anyone else is on the server.
+pub fn read_welcome(msg: [u8]) -> Option<(Ranges, bool)> {
+    if msg.len() != WELCOME_BYTES || msg[0u64] != MSG_WELCOME || msg[1u64] != PROTOCOL { return .None }
+    .Some((Ranges { whisper: msg[2u64], normal: msg[3u64], shout: msg[4u64] }, msg[5u64] != 0u8))
+}
+
+/// Writes the header of a client's voice message; the sound follows at `UP_HEADER`.
+pub fn write_up_header(mut out: [u8], loudness: Loudness, last: bool, seq: u16) {
+    out[0u64] = MSG_VOICE
+    out[1u64] = loudness.to_bits() | (if last { FLAG_LAST } else { 0u8 })
+    put_u16(mut out, 2u64, seq)
+}
+
+/// Whether `msg` is a voice message a client may send. The sound itself is not decoded here: a
+/// client's decoder has to survive any bytes anyway.
+pub fn is_up_voice(msg: [u8]) -> bool {
+    msg.len() > UP_HEADER && msg.len() <= UP_HEADER + murmur.MAX_PACKET && msg[0u64] == MSG_VOICE
+}
+
+/// Turns a client's checked voice message into the one listeners get, and returns its length.
+pub fn relay_voice(up: [u8], speaker: u32, pos: marrow.Vec3d, mut out: [u8]) -> u64 {
+    let sound: [u8] = up[UP_HEADER..]
+    out[0u64] = MSG_VOICE
+    out[1u64] = up[1u64] & (3u8 | FLAG_LAST)
+    out[2u64] = up[2u64]
+    out[3u64] = up[3u64]
+    put_u32(mut out, 4u64, speaker)
+    put_coord(mut out, 8u64, pos.x)
+    put_coord(mut out, 12u64, pos.y)
+    put_coord(mut out, 16u64, pos.z)
+    let n: u64 = sound.len()
+    put_bytes(mut out, DOWN_HEADER, sound)
+    DOWN_HEADER + n
+}
+
+/// Header of a relayed voice message, or `.None` when it is not one. The sound follows at
+/// `DOWN_HEADER`.
+pub fn read_heard(msg: [u8]) -> Option<Heard> {
+    if msg.len() <= DOWN_HEADER || msg.len() > MAX_MESSAGE || msg[0u64] != MSG_VOICE { return .None }
+    .Some(Heard {
+        speaker: get_u32(msg, 4u64)
+        loudness: loudness_from_flags(msg[1u64])
+        last: (msg[1u64] & FLAG_LAST) != 0u8
+        seq: get_u16(msg, 2u64)
+        pos: marrow.Vec3d { x: get_coord(msg, 8u64), y: get_coord(msg, 12u64), z: get_coord(msg, 16u64) }
+    })
+}
+
+/// Frames from `a` forward to `b`, counting across the wrap. Over 32767 means `b` is behind `a`.
+pub fn seq_ahead(a: u16, b: u16) -> u32 { (b.to_u32() + 65536u32 - a.to_u32()) & 0xFFFFu32 }

@@ -1,0 +1,168 @@
+/// The microphone side: capture, clean, decide whether to send, encode, send.
+namespace earshot
+
+/// Bytes one frame may take, about 33 kbit/s.
+pub const FRAME_BYTES: u64 = 88u64
+// Voice activation notices a word slightly after it starts, so the two frames before go out too.
+priv const LEAD: u64 = 2u64
+// Letting go of the key a moment early must not clip the last word.
+priv const TAIL_NS: u64 = 150_000_000u64
+priv const RETRY_NS: u64 = 3_000_000_000u64
+// After a long stall, old sound is worth less than being on time.
+priv const MOST_BEHIND: u32 = 12u32
+
+/// State of the player's own voice.
+pub struct Talk {
+    priv enc: murmur.Encoder
+    priv chain: murmur.MicChain
+    priv pcm: Vec<i16>
+    priv fill: u64
+    // The last encoded frames that were not sent.
+    priv lead: [[u8; 88]; 2]
+    priv lead_len: [u64; 2]
+    priv lead_n: u64
+    priv seq: u16
+    priv held_ns: u64
+    priv retry_ns: u64
+    /// Capture device in use, `""` for the system default.
+    pub device: str
+    /// Whether this mod holds the microphone.
+    pub open: bool
+    /// Whether the last open failed or the device vanished.
+    pub failed: bool
+    /// Whether frames are going out.
+    pub sending: bool
+    /// Loudness in force.
+    pub loudness: Loudness
+    /// Latest microphone level in dBFS.
+    pub level_db: f32
+    /// Frames sent since the start.
+    pub sent: u64
+}
+
+/// A silent, closed microphone.
+pub fn Talk.new() -> Talk {
+    Talk {
+        enc: murmur.Encoder.new(), chain: murmur.MicChain.new(), pcm: Vec.filled<i16>(murmur.FRAME, 0i16), fill: 0u64,
+        lead: [[0u8; 88]; 2], lead_len: [0u64; 2], lead_n: 0u64, seq: 0u16, held_ns: 0u64, retry_ns: 0u64,
+        device: "", open: false, failed: false, sending: false, loudness: .Normal, level_db: -120.0f32, sent: 0u64,
+    }
+}
+
+/// Opens or closes the microphone to match `want`, retrying a failed device now and then.
+pub fn Talk.hold(mut t: Talk, want: bool, now: u64) needs { marrow.Mic } {
+    let state: u32 = marrow.Mic.mic_state()
+    if t.open && (state == marrow.MIC_FAILED || state == marrow.MIC_CLOSED) {
+        // Unplugged, or the host let go of it when the world closed.
+        marrow.Mic.mic_close()
+        t.open = false
+        t.failed = state == marrow.MIC_FAILED
+        t.retry_ns = now + RETRY_NS
+        t.rest()
+    }
+    if want && !t.open && now >= t.retry_ns {
+        t.open = marrow.Mic.mic_open(t.device)
+        t.failed = !t.open
+        t.retry_ns = now + RETRY_NS
+    } else if !want && t.open {
+        marrow.Mic.mic_close()
+        t.open = false
+        t.retry_ns = 0u64
+        t.rest()
+    }
+    if t.open && state == marrow.MIC_LIVE { t.failed = false }
+}
+
+/// Switches to another device.
+pub fn Talk.use_device(mut t: Talk, device: str) needs { marrow.Mic } {
+    if t.open {
+        marrow.Mic.mic_close()
+        t.open = false
+    }
+    t.device = device.clone()
+    t.failed = false
+    t.retry_ns = 0u64
+    t.rest()
+}
+
+priv fn Talk.rest(mut t: Talk) {
+    t.fill = 0u64
+    t.lead_n = 0u64
+    t.level_db = -120.0f32
+    t.enc.reset()
+}
+
+priv fn Talk.ship(mut t: Talk, sound: [u8], last: bool) needs { marrow.Net } {
+    let msg: [u8; 256] = [0u8; 256]
+    write_up_header(mut msg, t.loudness, last, t.seq)
+    let n: u64 = UP_HEADER + sound.len()
+    put_bytes(mut msg, UP_HEADER, sound)
+    let _: bool = marrow.Net.send_server(marrow.channel_hash(CHANNEL_UP), msg[0u64..n])
+    t.seq = ((t.seq.to_u32() + 1u32) & 0xFFFFu32).to_u16()
+    t.sent += 1u64
+}
+
+/// Tells listeners the voice stopped when there is no more microphone sound to say it with.
+pub fn Talk.stop(mut t: Talk) needs { marrow.Net } {
+    if !t.sending { return }
+    t.sending = false
+    t.lead_n = 0u64
+    let still: Vec<i16> = Vec.filled<i16>(murmur.FRAME, 0i16)
+    let out: [u8; 88] = [0u8; 88]
+    let n: u64 = t.enc.encode(still.view_of(), FRAME_BYTES, mut out)
+    if n > 0u64 { t.ship(out[0u64..n], true) }
+}
+
+/// Handles the sound captured since the last frame. `key` is whether the talk key is down and `may`
+/// whether anyone could hear. With `echo` set, the cleaned sound is also written to that stream.
+pub fn Talk.pump(mut t: Talk, s: Settings, key: bool, may: bool, echo: u32, now: u64) needs { marrow.Audio, marrow.Mic, marrow.Net } {
+    if key { t.held_ns = now }
+    if !t.open { return }
+    t.enc.set_denoise(s.denoise)
+    let cfg: murmur.MicConfig = murmur.MicConfig { gain_db: s.gain_db, auto_gain: s.auto_gain, gate_db: s.gate_db }
+    let done: u32 = 0u32
+    while true {
+        let got: u64 = marrow.Mic.mic_read(mut t.pcm[t.fill..]).to_u64()
+        t.fill += got
+        if t.fill < murmur.FRAME { return }
+        t.fill = 0u64
+        let level: murmur.MicLevel = t.chain.process(mut t.pcm, cfg)
+        t.level_db = level.rms_db
+        if echo != 0u32 { let _: u32 = marrow.Audio.stream_write(echo, t.pcm.view_of()) }
+
+        // Every frame is encoded, sent or not: the codec's window needs the frame before.
+        let out: [u8; 88] = [0u8; 88]
+        let n: u64 = t.enc.encode(t.pcm.view_of(), FRAME_BYTES, mut out)
+        if n == 0u64 { continue }
+        let held: bool = t.held_ns != 0u64 && now < t.held_ns + TAIL_NS
+        let on: bool = may && (if s.trigger == .Hold { held } else { level.speaking })
+        if on {
+            if !t.sending && s.trigger == .Voice {
+                for i in 0u64..t.lead_n {
+                    let early: [u8; 88] = t.lead[i]
+                    t.ship(early[0u64..t.lead_len[i]], false)
+                }
+            }
+            t.lead_n = 0u64
+            t.sending = true
+            t.ship(out[0u64..n], false)
+        } else if t.sending {
+            t.sending = false
+            t.ship(out[0u64..n], true)
+        } else {
+            if t.lead_n == LEAD {
+                t.lead[0u64] = t.lead[1u64]
+                t.lead_len[0u64] = t.lead_len[1u64]
+                t.lead_n = LEAD - 1u64
+            }
+            t.lead[t.lead_n] = out
+            t.lead_len[t.lead_n] = n
+            t.lead_n += 1u64
+        }
+        done += 1u32
+        if done >= MOST_BEHIND {
+            while marrow.Mic.mic_read(mut t.pcm) == murmur.FRAME.to_u32() {}
+            return
+        }
+    }
+}

@@ -1,0 +1,12 @@
+/// Earshot: hear the players around you. Proximity voice chat for Marrow.
+Package {
+    name: "earshot"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "murmur", caps: [], source: .Path { path: "murmur" } },
+        Dep { name: "marrow", caps: [] },
+        Dep { name: "kit_vanilla", caps: [] },
+        Dep { name: "ai", caps: [] }
+    ]
+}

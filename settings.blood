@@ -1,0 +1,143 @@
+/// What the player can change, and where it is kept: `config/earshot.bcfg`.
+namespace earshot
+
+/// What opens the microphone.
+@derive(Copy, Eq)
+pub enum Trigger {
+    /// Only while the talk key is held.
+    Hold,
+    /// Whenever the voice is loud enough.
+    Voice,
+}
+
+/// Number of rebindable keys.
+pub const KEY_COUNT: u64 = 5u64
+/// Index of the key that talks while held.
+pub const BIND_TALK: u64 = 0u64
+/// Index of the key that mutes the microphone.
+pub const BIND_MUTE: u64 = 1u64
+/// Index of the key that silences everyone.
+pub const BIND_DEAFEN: u64 = 2u64
+/// Index of the key that steps between whisper, normal and shout.
+pub const BIND_LOUDNESS: u64 = 3u64
+/// Index of the key that opens the settings.
+pub const BIND_SETTINGS: u64 = 4u64
+
+priv const KEY_NAMES: [str; 5] = ["key.talk", "key.mute", "key.deafen", "key.loudness", "key.settings"]
+
+/// Everything on the settings screen.
+@derive(Copy, Eq)
+pub struct Settings {
+    /// What opens the microphone.
+    pub trigger: Trigger
+    /// Level that counts as talking, in dBFS.
+    pub gate_db: f32
+    /// Manual microphone gain in dB.
+    pub gain_db: f32
+    /// Whether to even out the microphone's level.
+    pub auto_gain: bool
+    /// Whether to remove steady background noise.
+    pub denoise: bool
+    /// Volume of everyone else, 0 to 2.
+    pub volume: f32
+    /// Whether walls muffle voices.
+    pub walls: bool
+    /// Whether to show who is talking.
+    pub names: bool
+    /// Whether the microphone is muted.
+    pub muted: bool
+    /// Whether everyone else is silenced.
+    pub deafened: bool
+    /// Key codes, indexed by `BIND_*`; `0` is unbound.
+    pub keys: [u32; 5]
+}
+
+/// The settings of someone who has never opened the screen.
+pub fn Settings.new() -> Settings {
+    Settings {
+        trigger: .Hold, gate_db: -45.0f32, gain_db: 0.0f32, auto_gain: true, denoise: true, volume: 1.0f32,
+        walls: true, names: true, muted: false, deafened: false,
+        keys: [marrow.KEY_V, marrow.KEY_M, marrow.KEY_N, marrow.KEY_B, marrow.KEY_J],
+    }
+}
+
+/// Parses an optionally negative whole number, or returns `fallback`.
+pub fn parse_whole(raw: str, fallback: i32) -> i32 {
+    let b: [u8] = raw
+    let minus: bool = b.len() > 0u64 && b[0u64] == '-'
+    let digits: [u8] = if minus { b[1u64..] } else { b }
+    if digits.len() == 0u64 || digits.len() > 6u64 { return fallback }
+    let n: i32 = 0i32
+    for c in digits {
+        if c < '0' || c > '9' { return fallback }
+        n = n * 10i32 + (c - '0').to_i32()
+    }
+    if minus { 0i32 - n } else { n }
+}
+
+priv fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x > lo) { lo } else if x > hi { hi } else { x }
+}
+
+priv fn get_number(key: str, fallback: f32, lo: f32, hi: f32) -> f32 needs { marrow.Save } {
+    clamp(parse_whole(marrow.Save.cfg_get(key, ""), fallback.to_i32()).to_f32(), lo, hi)
+}
+
+priv fn get_flag(key: str, fallback: bool) -> bool needs { marrow.Save } {
+    let v: str = marrow.Save.cfg_get(key, "")
+    if v == "on" { true } else if v == "off" { false } else { fallback }
+}
+
+priv fn put_number(key: str, v: f32) needs { marrow.Save } {
+    let n: i32 = v.round().to_i32()
+    marrow.Save.cfg_set(key, "${n}")
+}
+
+priv fn put_flag(key: str, on: bool) needs { marrow.Save } {
+    marrow.Save.cfg_set(key, if on { "on" } else { "off" })
+}
+
+/// Reads the settings, falling back to the defaults for anything missing or broken.
+pub fn Settings.load() -> Settings needs { marrow.Save } {
+    let s: Settings = Settings.new()
+    s.trigger = if marrow.Save.cfg_get("trigger", "") == "voice" { .Voice } else { .Hold }
+    s.gate_db = get_number("gate", s.gate_db, -80.0f32, -10.0f32)
+    s.gain_db = get_number("gain", s.gain_db, -20.0f32, 30.0f32)
+    s.auto_gain = get_flag("auto_gain", s.auto_gain)
+    s.denoise = get_flag("denoise", s.denoise)
+    s.volume = get_number("volume", 100.0f32, 0.0f32, 200.0f32) / 100.0f32
+    s.walls = get_flag("walls", s.walls)
+    s.names = get_flag("names", s.names)
+    s.muted = get_flag("muted", s.muted)
+    s.deafened = get_flag("deafened", s.deafened)
+    for i in 0u64..KEY_COUNT {
+        let code: i32 = parse_whole(marrow.Save.cfg_get(KEY_NAMES[i], ""), s.keys[i].to_i32())
+        if code >= 0i32 && code < 512i32 { s.keys[i] = code.to_u32() }
+    }
+    s
+}
+
+/// Writes what differs from `before`, so an untouched setting keeps following the default.
+pub fn Settings.store(s: Settings, before: Settings) needs { marrow.Save } {
+    if s.trigger != before.trigger { marrow.Save.cfg_set("trigger", if s.trigger == .Voice { "voice" } else { "hold" }) }
+    if s.gate_db != before.gate_db { put_number("gate", s.gate_db) }
+    if s.gain_db != before.gain_db { put_number("gain", s.gain_db) }
+    if s.auto_gain != before.auto_gain { put_flag("auto_gain", s.auto_gain) }
+    if s.denoise != before.denoise { put_flag("denoise", s.denoise) }
+    if s.volume != before.volume { put_number("volume", s.volume * 100.0f32) }
+    if s.walls != before.walls { put_flag("walls", s.walls) }
+    if s.names != before.names { put_flag("names", s.names) }
+    if s.muted != before.muted { put_flag("muted", s.muted) }
+    if s.deafened != before.deafened { put_flag("deafened", s.deafened) }
+    for i in 0u64..KEY_COUNT {
+        if s.keys[i] != before.keys[i] { put_number(KEY_NAMES[i], s.keys[i].to_f32()) }
+    }
+}
+
+/// Config key that holds one player's volume, or `""` when their UUID is unknown.
+pub fn volume_key(player: u32) -> str needs { marrow.WorldRead } {
+    match marrow.WorldRead.player_uuid(player) {
+        .Some((hi, lo)) => "volume.${hi}.${lo}",
+        .None => "",
+    }
+}

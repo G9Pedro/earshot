@@ -1,0 +1,361 @@
+/// The listening side: one decoder and one positioned stream per speaker.
+///
+/// `marrow.Net` runs over the game's own connection, so frames arrive in order and none go missing
+/// on the way. What varies is when: the stream's own queue is the jitter buffer, topped up with
+/// silence when someone starts and trimmed by cutting whole pitch periods when it grows too long.
+namespace earshot
+
+// Samples kept queued so that a late frame is not heard. Grows when the queue runs dry.
+priv const CUSHION_FIRST: f32 = 2880.0f32
+priv const CUSHION_LEAST: f32 = 1920.0f32
+priv const CUSHION_MOST: f32 = 9600.0f32
+priv const CUSHION_GROW: f32 = 960.0f32
+// Samples of cushion given back for each second that goes well.
+priv const CUSHION_EASE: f32 = 48.0f32
+// Past this much beyond the cushion, sound is dropped outright instead of trimmed.
+priv const TOO_LATE: u32 = 24000u32
+priv const MOST_GUESSED: u32 = 3u32
+priv const STREAM_IDLE_NS: u64 = 5_000_000_000u64
+priv const FORGET_NS: u64 = 60_000_000_000u64
+priv const PROBE_NS: u64 = 120_000_000u64
+priv const MOST_WALLS: u32 = 4u32
+
+/// Someone who has spoken recently.
+pub struct Speaker {
+    /// Their entity id.
+    pub id: u32
+    /// Their profile name, `""` until known.
+    pub name: str
+    /// Playback stream, `0` while silent.
+    pub stream: u32
+    /// Whether they are mid-sentence.
+    pub talking: bool
+    /// Loudness of their latest frame.
+    pub loudness: Loudness
+    /// Where they are heard from.
+    pub pos: marrow.Vec3d
+    /// How loud they are here, 0 to 1, after distance.
+    pub near: f32
+    /// Level of their latest frame, 0 to 1, for the talking indicator.
+    pub level: f32
+    /// The player's own volume for them, 0 to 2.
+    pub volume: f32
+    /// How much wall is in the way, 0 to 1.
+    pub walls: f32
+    /// Time of their latest frame.
+    pub heard_ns: u64
+    /// Samples of delay being kept.
+    pub cushion: f32
+    /// Frames made up because the real one was late.
+    pub guessed: u64
+    priv dec: murmur.Decoder
+    priv wall: murmur.Muffle
+    priv at: marrow.Vec3d
+    priv next: u16
+    priv guesses: u32
+    priv probe_ns: u64
+    priv key: str
+}
+
+/// Everyone who can be heard.
+pub struct Ears {
+    /// Recent speakers, in the order they first spoke.
+    pub speakers: Vec<Speaker>
+    priv pcm: Vec<i16>
+}
+
+/// Ears that have heard nobody.
+pub fn Ears.new() -> Ears {
+    Ears { speakers: Vec.new<Speaker>(), pcm: Vec.filled<i16>(murmur.FRAME, 0i16) }
+}
+
+/// Loudness at `dist` blocks from someone who carries `reach` blocks: full for the first few,
+/// then falling as sound does, and fading to nothing by the edge so nobody pops in or out.
+pub fn carry(dist: f32, reach: f32) -> f32 {
+    if !(reach > 0.0f32) || !(dist < reach) { return 0.0f32 }
+    let full: f32 = std.f32.max(1.5f32, reach * 0.1f32)
+    let t: f32 = dist / reach
+    let edge: f32 = 1.0f32 - t * t * t * t
+    let fall: f32 = if dist <= full { 1.0f32 } else { (full / dist).pow(0.8f32) }
+    fall * edge * edge
+}
+
+/// Mean level of a frame on a 0 to 1 scale that suits a meter.
+pub fn meter(pcm: [i16]) -> f32 {
+    if pcm.len() == 0u64 { return 0.0f32 }
+    let sum: f32 = 0.0f32
+    for v in pcm {
+        let x: f32 = v.to_f32() / 32768.0f32
+        sum += x * x
+    }
+    meter_db(10.0f32 * (sum / pcm.len().to_f32() + 1.0e-12f32).log10())
+}
+
+/// The same scale for a level in dBFS: silent at -60, full at -10.
+pub fn meter_db(db: f32) -> f32 { clamp((db + 60.0f32) / 50.0f32, 0.0f32, 1.0f32) }
+
+/// Cuts 5 to 10 ms out of `pcm` where the sound best matches itself, blending across the cut, and
+/// returns the new length. Speech keeps its pitch; it only goes by a little faster.
+pub fn tighten(mut pcm: [i16]) -> u64 {
+    let n: u64 = pcm.len()
+    let blend: u64 = 192u64
+    if n < 1024u64 { return n }
+    // Cut from the middle, leaving both ends of the frame as they were.
+    let from: u64 = 160u64
+    let best: u64 = 240u64
+    let best_score: f32 = -2.0f32
+    let lag: u64 = 240u64
+    while lag <= 480u64 {
+        let dot: f32 = 0.0f32
+        let ea: f32 = 1.0f32
+        let eb: f32 = 1.0f32
+        let i: u64 = 0u64
+        while i < blend {
+            let a: f32 = pcm[from + i].to_f32()
+            let b: f32 = pcm[from + lag + i].to_f32()
+            dot += a * b
+            ea += a * a
+            eb += b * b
+            i += 4u64
+        }
+        let score: f32 = dot / (ea * eb).sqrt()
+        if score > best_score {
+            best_score = score
+            best = lag
+        }
+        lag += 4u64
+    }
+    for i in 0u64..blend {
+        let t: f32 = (i.to_f32() + 0.5f32) / blend.to_f32()
+        let a: f32 = pcm[from + i].to_f32()
+        let b: f32 = pcm[from + best + i].to_f32()
+        pcm[from + i] = (a + (b - a) * t).round().to_i16()
+    }
+    let k: u64 = from + blend
+    while k + best < n {
+        pcm[k] = pcm[k + best]
+        k += 1u64
+    }
+    n - best
+}
+
+priv fn write_silence(stream: u32, samples: u32) needs { marrow.Audio } {
+    let quiet: [i16; 256] = [0i16; 256]
+    let left: u64 = samples.to_u64()
+    while left > 0u64 {
+        let n: u64 = std.num.min(left, 256u64)
+        let _: u32 = marrow.Audio.stream_write(stream, quiet[0u64..n])
+        left -= n
+    }
+}
+
+priv fn Ears.find(ears: Ears, id: u32) -> Option<u64> {
+    for i in 0u64..ears.speakers.len() {
+        if ears.speakers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Opens a stream for speaker `at`, taking one from a quieter speaker when all are in use.
+priv fn Ears.open_stream(mut ears: Ears, at: u64) needs { marrow.Audio } {
+    let got: u32 = marrow.Audio.stream_open()
+    if got == 0u32 {
+        let victim: Option<u64> = .None
+        let least: f32 = ears.speakers[at].near
+        for i in 0u64..ears.speakers.len() {
+            if i == at || ears.speakers[i].stream == 0u32 { continue }
+            let weight: f32 = if ears.speakers[i].talking { ears.speakers[i].near } else { -1.0f32 }
+            if weight < least {
+                least = weight
+                victim = .Some(i)
+            }
+        }
+        let .Some(v) = victim else { return }
+        marrow.Audio.stream_close(ears.speakers[v].stream)
+        ears.speakers[v].stream = 0u32
+        got = marrow.Audio.stream_open()
+    }
+    ears.speakers[at].stream = got
+}
+
+/// Takes one relayed voice message.
+pub fn Ears.hear(mut ears: Ears, msg: [u8], me: marrow.Vec3d, ranges: Ranges, s: Settings, now: u64) needs { marrow.Audio, marrow.Save, marrow.WorldRead } {
+    let .Some(h) = read_heard(msg) else { return }
+    let at: u64 = match ears.find(h.speaker) {
+        .Some(i) => i,
+        .None => {
+            let key: str = volume_key(h.speaker)
+            let volume: f32 = if key.len() > 0u64 { get_number(key, 100.0f32, 0.0f32, 200.0f32) / 100.0f32 } else { 1.0f32 }
+            ears.speakers.push(Speaker {
+                id: h.speaker, name: marrow.WorldRead.player_name(h.speaker), stream: 0u32, talking: false,
+                loudness: h.loudness, pos: h.pos, near: 0.0f32, level: 0.0f32, volume, walls: 0.0f32, heard_ns: now,
+                cushion: CUSHION_FIRST, guessed: 0u64, dec: murmur.Decoder.new(), wall: murmur.Muffle.new(), at: h.pos,
+                next: h.seq, guesses: 0u32, probe_ns: 0u64, key,
+            })
+            ears.speakers.len() - 1u64
+        }
+    }
+    let fresh: bool = !ears.speakers[at].talking
+    ears.speakers[at].loudness = h.loudness
+    ears.speakers[at].at = h.pos
+    ears.speakers[at].heard_ns = now
+    if fresh {
+        ears.speakers[at].pos = h.pos
+        ears.speakers[at].near = carry(distance_sq(h.pos, me).sqrt().to_f32(), ranges.of(h.loudness))
+    }
+    ears.speakers[at].talking = !h.last
+    if s.deafened || ears.speakers[at].volume == 0.0f32 {
+        ears.speakers[at].level = 0.0f32
+        return
+    }
+    if ears.speakers[at].stream == 0u32 {
+        ears.open_stream(at)
+        if ears.speakers[at].stream == 0u32 { return }
+        ears.speakers[at].dec.reset()
+        ears.speakers[at].place(ears.speakers[at].near, s)
+    }
+
+    let stream: u32 = ears.speakers[at].stream
+    let queued: u32 = marrow.Audio.stream_queued(stream)
+    if fresh {
+        // A pause long enough to end the last sentence leaves nothing worth blending into.
+        if queued == 0u32 { ears.speakers[at].dec.reset() }
+    } else {
+        let gap: u32 = seq_ahead(ears.speakers[at].next, h.seq)
+        if gap > 0u32 && gap <= MOST_GUESSED {
+            // Frames the server withheld, for example while stepping in and out of range.
+            for _ in 0u32..gap { ears.guess(at, stream) }
+        }
+    }
+    ears.speakers[at].next = ((h.seq.to_u32() + 1u32) & 0xFFFFu32).to_u16()
+    ears.speakers[at].guesses = 0u32
+
+    let ok: bool = ears.speakers[at].dec.decode(msg[DOWN_HEADER..], mut ears.pcm)
+    if !ok { ears.speakers[at].dec.conceal(mut ears.pcm) }
+    ears.speakers[at].level = meter(ears.pcm.view_of())
+
+    let cushion: u32 = ears.speakers[at].cushion.to_u32()
+    queued = marrow.Audio.stream_queued(stream)
+    if queued < 256u32 {
+        write_silence(stream, cushion)
+        queued = cushion
+    }
+    if queued > cushion + TOO_LATE { return }
+    let keep: u64 = if queued > cushion + murmur.FRAME.to_u32() { tighten(mut ears.pcm) } else { murmur.FRAME }
+    ears.speakers[at].wall.process(mut ears.pcm[0u64..keep], ears.speakers[at].walls)
+    let _: u32 = marrow.Audio.stream_write(stream, ears.pcm[0u64..keep])
+}
+
+/// Fills in for a frame that is late or withheld.
+priv fn Ears.guess(mut ears: Ears, at: u64, stream: u32) needs { marrow.Audio } {
+    ears.speakers[at].dec.conceal(mut ears.pcm)
+    ears.speakers[at].wall.process(mut ears.pcm, ears.speakers[at].walls)
+    ears.speakers[at].guessed += 1u64
+    let _: u32 = marrow.Audio.stream_write(stream, ears.pcm.view_of())
+}
+
+priv fn Speaker.place(sp: Speaker, gain: f32, s: Settings) needs { marrow.Audio } {
+    let g: f32 = if s.deafened { 0.0f32 } else { gain * sp.volume * s.volume }
+    let _: bool = marrow.Audio.stream_place(sp.stream, sp.pos, clamp(g, 0.0f32, marrow.AUDIO_MAX_GAIN), false)
+}
+
+/// How much wall lies between two points: 0 for a clear line, closer to 1 with each block.
+pub fn wall_between(dim: i32, from: marrow.Vec3d, to: marrow.Vec3d) -> f32 needs { marrow.WorldRead } {
+    let span: f64 = distance_sq(from, to).sqrt()
+    if !(span > 0.5f64) { return 0.0f32 }
+    let dir: marrow.Vec3d = marrow.Vec3d { x: (to.x - from.x) / span, y: (to.y - from.y) / span, z: (to.z - from.z) / span }
+    let gone: f64 = 0.0f64
+    let clear: f32 = 1.0f32
+    let hits: u32 = 0u32
+    while hits < MOST_WALLS && gone < span {
+        let start: marrow.Vec3d = marrow.Vec3d { x: from.x + dir.x * gone, y: from.y + dir.y * gone, z: from.z + dir.z * gone }
+        let .Some(hit) = marrow.WorldRead.raycast(dim, start, dir, (span - gone).to_f32()) else { break }
+        clear *= 0.55f32
+        hits += 1u32
+        // Step past the block just struck, so a thick wall counts once per block.
+        gone += distance_sq(start, hit.hit_pos).sqrt() + 1.0f64
+    }
+    1.0f32 - clear
+}
+
+/// Moves every voice to where its speaker is, keeps the queues healthy and lets go of the idle.
+pub fn Ears.tend(mut ears: Ears, me: marrow.Vec3d, dim: i32, ranges: Ranges, s: Settings, dt: f32, now: u64) needs { marrow.Audio, marrow.WorldRead } {
+    let step: f32 = clamp(dt, 0.0f32, 0.25f32)
+    let i: u64 = 0u64
+    while i < ears.speakers.len() {
+        let idle: u64 = if now > ears.speakers[i].heard_ns { now - ears.speakers[i].heard_ns } else { 0u64 }
+        if idle > FORGET_NS {
+            if ears.speakers[i].stream != 0u32 { marrow.Audio.stream_close(ears.speakers[i].stream) }
+            try { let _: Speaker = ears.speakers.remove(i)? } catch { std.NotFound { .. } => { i += 1u64 } }
+            continue
+        }
+        // Someone who left mid-word never says so.
+        if ears.speakers[i].talking && idle > 1_000_000_000u64 { ears.speakers[i].talking = false }
+        if !ears.speakers[i].talking {
+            ears.speakers[i].level *= 1.0f32 - std.f32.min(1.0f32, step * 12.0f32)
+            if idle > STREAM_IDLE_NS && ears.speakers[i].stream != 0u32 {
+                marrow.Audio.stream_close(ears.speakers[i].stream)
+                ears.speakers[i].stream = 0u32
+            }
+        }
+        if ears.speakers[i].name.len() == 0u64 && ears.speakers[i].talking {
+            ears.speakers[i].name = marrow.WorldRead.player_name(ears.speakers[i].id)
+        }
+        let stream: u32 = ears.speakers[i].stream
+        if stream != 0u32 {
+            // The game knows where nearby players are between frames of speech; the server's word
+            // covers those too far off to be drawn.
+            let goal: marrow.Vec3d = match marrow.WorldRead.player_pose(ears.speakers[i].id) {
+                .Some((feet, _yaw, _pitch)) => marrow.Vec3d { x: feet.x, y: feet.y + MOUTH, z: feet.z },
+                .None => ears.speakers[i].at,
+            }
+            let was: marrow.Vec3d = ears.speakers[i].pos
+            let ease: f64 = if distance_sq(was, goal) > 64.0f64 { 1.0f64 } else { std.f32.min(1.0f32, step * 18.0f32).to_f64() }
+            let pos: marrow.Vec3d = marrow.Vec3d {
+                x: was.x + (goal.x - was.x) * ease, y: was.y + (goal.y - was.y) * ease, z: was.z + (goal.z - was.z) * ease,
+            }
+            ears.speakers[i].pos = pos
+            let near: f32 = carry(distance_sq(pos, me).sqrt().to_f32(), ranges.of(ears.speakers[i].loudness))
+            // Changing from a shout to a whisper should not jump either.
+            ears.speakers[i].near += (near - ears.speakers[i].near) * std.f32.min(1.0f32, step * 20.0f32)
+            ears.speakers[i].place(ears.speakers[i].near, s)
+
+            if !s.walls {
+                ears.speakers[i].walls = 0.0f32
+            } else if now >= ears.speakers[i].probe_ns {
+                // Sound bends over low walls, so a second line passes above the heads.
+                let over: marrow.Vec3d = marrow.Vec3d { x: pos.x, y: pos.y + 1.2f64, z: pos.z }
+                let mine: marrow.Vec3d = marrow.Vec3d { x: me.x, y: me.y + 1.2f64, z: me.z }
+                ears.speakers[i].walls = (wall_between(dim, me, pos) + wall_between(dim, mine, over)) * 0.5f32
+                ears.speakers[i].probe_ns = now + PROBE_NS
+            }
+
+            if ears.speakers[i].talking {
+                ears.speakers[i].cushion = std.f32.max(CUSHION_LEAST, ears.speakers[i].cushion - CUSHION_EASE * step)
+                if marrow.Audio.stream_queued(stream) < 512u32 && ears.speakers[i].guesses < MOST_GUESSED {
+                    if ears.speakers[i].guesses == 0u32 {
+                        ears.speakers[i].cushion = std.f32.min(CUSHION_MOST, ears.speakers[i].cushion + CUSHION_GROW)
+                    }
+                    ears.speakers[i].guesses += 1u32
+                    ears.guess(i, stream)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Sets how loud speaker `at` is for this player and remembers it.
+pub fn Ears.set_volume(mut ears: Ears, at: u64, volume: f32) needs { marrow.Save, marrow.WorldRead } {
+    ears.speakers[at].volume = clamp(volume, 0.0f32, 2.0f32)
+    if ears.speakers[at].key.len() == 0u64 { ears.speakers[at].key = volume_key(ears.speakers[at].id) }
+    if ears.speakers[at].key.len() > 0u64 { put_number(ears.speakers[at].key, ears.speakers[at].volume * 100.0f32) }
+}
+
+/// Closes every stream and forgets everyone.
+pub fn Ears.clear(mut ears: Ears) needs { marrow.Audio } {
+    for i in 0u64..ears.speakers.len() {
+        if ears.speakers[i].stream != 0u32 { marrow.Audio.stream_close(ears.speakers[i].stream) }
+    }
+    ears.speakers.clear()
+}

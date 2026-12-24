@@ -1,0 +1,532 @@
+/// Runs a whole server with two players in memory: real hooks, real codec, simulated Minecraft.
+namespace earshot
+
+priv const ALICE: u32 = 11u32
+priv const BOB: u32 = 22u32
+
+priv fn at(x: f64) -> marrow.Vec3d { marrow.Vec3d { x, y: 64.0f64, z: 0.0f64 } }
+
+/// Three simulated games and the wires between them.
+priv struct Town {
+    server: std.sync.Shared<std.sync.Mutex<marrow.SimState>>
+    alice: std.sync.Shared<std.sync.Mutex<marrow.SimState>>
+    bob: std.sync.Shared<std.sync.Mutex<marrow.SimState>>
+    // Position in the tone Alice speaks.
+    phase: u64
+    speaking: bool
+    // What Bob's speakers played, frame by frame.
+    heard: Vec<i16>
+    // Frames on which his queue ran dry while Alice was talking.
+    dry: u32
+    frame: u64
+    // Messages are delivered every this many frames, to act out a bad connection.
+    lag: u64
+}
+
+priv fn player_sim(id: u32, x: f64) -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    marrow.sim_set_player_vitals(s, marrow.LOCAL_PLAYER_ID, .Some(marrow.player_vitals_empty()))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.dt = 1.0f32 / 60.0f32
+        st.time_ns = 1_000_000_000u64
+        st.pos = marrow.Vec3d { x, y: 64.0f64 + MOUTH, z: 0.0f64 }
+    })
+    let _: ai.EntityId = marrow.sim_add_player(s, ALICE, 0i32, at(0.0f64))
+    let _: ai.EntityId = marrow.sim_add_player(s, BOB, 0i32, at(if id == BOB { x } else { 0.0f64 }))
+    marrow.sim_set_player_name(s, ALICE, "Alice")
+    marrow.sim_set_player_name(s, BOB, "Bob")
+    s
+}
+
+priv fn Town.new(bob_x: f64) -> Town {
+    let server: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(server, |mut st: marrow.SimState| {
+        st.dt = 1.0f32 / 60.0f32
+        st.time_ns = 1_000_000_000u64
+    })
+    let _: ai.EntityId = marrow.sim_add_player(server, ALICE, 0i32, at(0.0f64))
+    let _: ai.EntityId = marrow.sim_add_player(server, BOB, 0i32, at(bob_x))
+    Town {
+        server, alice: player_sim(ALICE, 0.0f64), bob: player_sim(BOB, bob_x), phase: 0u64, speaking: false,
+        heard: Vec.new<i16>(), dry: 0u32, frame: 0u64, lag: 1u64,
+    }
+}
+
+priv fn end(move s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } { on_shutdown() }
+    marrow.sim_close(move s)
+}
+
+priv fn Town.close(move t: Town) {
+    let Town { server, alice, bob, .. } = move t
+    end(move server)
+    end(move alice)
+    end(move bob)
+}
+
+/// Takes everything a sim sent since last time.
+priv fn outbox(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<(u32, u64, Vec<u8>)> {
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<(u32, u64, Vec<u8>)>>(s, |mut st: marrow.SimState| -> Vec<(u32, u64, Vec<u8>)> {
+        let out: Vec<(u32, u64, Vec<u8>)> = Vec.new<(u32, u64, Vec<u8>)>()
+        for p in st.sent {
+            let to: u32 = match p.target { .Player { player_id } => player_id, _ => 0u32 }
+            out.push((to, p.channel, p.payload.clone()))
+        }
+        st.sent.clear()
+        out
+    })
+}
+
+priv fn Town.route(t: Town) {
+    for (_to, channel, data) in outbox(t.alice) { marrow.sim_push_packet(t.server, channel, ALICE, data.view_of()) }
+    for (_to, channel, data) in outbox(t.bob) { marrow.sim_push_packet(t.server, channel, BOB, data.view_of()) }
+    provide { marrow.SimHost(t.server) } { on_net_c2s() }
+    for (to, channel, data) in outbox(t.server) {
+        if to == ALICE {
+            marrow.sim_push_packet(t.alice, channel, 0u32, data.view_of())
+        } else {
+            marrow.sim_push_packet(t.bob, channel, 0u32, data.view_of())
+        }
+    }
+}
+
+/// One 60th of a second in all three games.
+priv fn Town.step(mut t: Town) {
+    let block: [i16; 800] = [0i16; 800]
+    if t.speaking {
+        for i in 0u64..800u64 {
+            let x: f64 = (t.phase + i).to_f64() * std.f64.TAU * 220.0f64 / 48000.0f64
+            block[i] = ((x.sin() + 0.5f64 * (2.0f64 * x).sin() + 0.25f64 * (5.0f64 * x).sin()) * 5000.0f64).to_i16()
+        }
+        t.phase += 800u64
+    }
+    marrow.sim_mic_push_pcm(t.alice, block)
+    if t.frame % 3u64 == 0u64 { provide { marrow.SimHost(t.server) } { on_server_tick() } }
+    provide { marrow.SimHost(t.alice) } { on_frame_begin() }
+    if t.frame % t.lag == 0u64 { t.route() }
+    provide { marrow.SimHost(t.bob) } { on_frame_begin() }
+
+    // Bob's sound card plays one frame's worth.
+    let stream: u32 = t.stream()
+    if stream != 0u32 {
+        let q: Vec<i16> = marrow.sim_audio_stream_pcm(t.bob, stream)
+        if q.len() < 800u64 && t.speaking { t.dry += 1u32 }
+        for i in 0u64..800u64 { t.heard.push(if i < q.len() { q[i] } else { 0i16 }) }
+        let _: u32 = marrow.sim_audio_drain_stream(t.bob, stream, 800u32)
+    }
+    marrow.sim_advance_frame(t.server)
+    marrow.sim_advance_frame(t.alice)
+    marrow.sim_advance_frame(t.bob)
+    t.frame += 1u64
+}
+
+priv fn Town.run(mut t: Town, frames: u32) { for _ in 0u32..frames { t.step() } }
+
+/// Bob's stream for Alice, or `0`.
+priv fn Town.stream(t: Town) -> u32 {
+    std.sync.Shared.with_mutex<marrow.SimState, u32>(t.bob, |mut st: marrow.SimState| -> u32 {
+        if st.audio.streams.len() > 0u64 { st.audio.streams[0u64].id } else { 0u32 }
+    })
+}
+
+/// Reads something out of a player's client.
+priv fn peek<T>(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, look: (Client) -> T) -> T {
+    provide { marrow.SimHost(s) } {
+        let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return look(Client.new()) }
+        let v: T = look(lease.value.client[0u64])
+        marrow.state_release<State>(move lease)
+        v
+    }
+}
+
+priv fn change(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, edit: (mut Settings) -> ()) {
+    provide { marrow.SimHost(s) } {
+        let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
+        edit(mut lease.value.client[0u64].settings)
+        marrow.state_release<State>(move lease)
+    }
+}
+
+/// Noise removal would treat the test tone as a hum, and rightly so.
+priv fn plain(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    change(s, |mut c: Settings| {
+        c.denoise = false
+        c.auto_gain = false
+    })
+}
+
+priv fn loudness_of(pcm: [i16]) -> f32 {
+    let sum: f32 = 0.0f32
+    for v in pcm { sum += v.to_f32() * v.to_f32() }
+    (sum / pcm.len().to_f32()).sqrt()
+}
+
+test "holding the key carries a voice across the server and letting go ends it" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    t.run(70u32)
+    assert peek<Link>(t.alice, |c: Client| c.link) == .Up
+    assert peek<bool>(t.alice, |c: Client| c.company && c.talk.open)
+    assert t.stream() == 0u32
+
+    plain(t.alice)
+    t.speaking = true
+    t.run(20u32)
+    // Nobody is sent anything until the key is down.
+    assert t.stream() == 0u32
+    assert peek<u64>(t.alice, |c: Client| c.talk.sent) == 0u64
+
+    marrow.sim_set_key(t.alice, marrow.KEY_V, true)
+    t.run(180u32)
+    assert t.stream() != 0u32
+    assert t.dry <= 1u32
+    let n: u64 = t.heard.len()
+    assert loudness_of(t.heard[n - 48000u64..]) > 2000.0f32
+    assert peek<bool>(t.bob, |c: Client| c.ears.speakers[0u64].talking && c.ears.speakers[0u64].name == "Alice")
+    assert peek<u64>(t.bob, |c: Client| c.ears.speakers[0u64].guessed) <= 1u64
+
+    marrow.sim_set_key(t.alice, marrow.KEY_V, false)
+    t.run(30u32)
+    assert !peek<bool>(t.bob, |c: Client| c.ears.speakers[0u64].talking)
+    let quiet: u64 = t.heard.len()
+    t.run(30u32)
+    assert loudness_of(t.heard[quiet..]) == 0.0f32
+    // The stream is given back once she has been quiet for a while.
+    t.run(330u32)
+    assert t.stream() == 0u32
+}
+
+test "the delay added on top of the network stays near a tenth of a second" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    t.run(70u32)
+    plain(t.alice)
+    marrow.sim_set_key(t.alice, marrow.KEY_V, true)
+    t.run(30u32)
+    // Wait for the voice after a silence to come out of Bob's speakers.
+    let start: u64 = t.heard.len()
+    t.speaking = true
+    t.run(60u32)
+    let at: u64 = start
+    while at + 64u64 < t.heard.len() && loudness_of(t.heard[at..at + 64u64]) < 1000.0f32 { at += 64u64 }
+    let ms: u64 = (at - start) / 48u64
+    assert ms <= 110u64
+}
+
+test "a stuttering connection is smoothed over and the delay comes back down" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    t.run(70u32)
+    plain(t.alice)
+    marrow.sim_set_key(t.alice, marrow.KEY_V, true)
+    t.speaking = true
+    t.run(60u32)
+    // Everything arrives in bursts, five frames at a time.
+    t.lag = 5u64
+    t.run(120u32)
+    let settled: u32 = t.dry
+    t.run(240u32)
+    assert settled <= 3u32 && t.dry == settled
+    let grown: f32 = peek<f32>(t.bob, |c: Client| c.ears.speakers[0u64].cushion)
+    assert grown > 2880.0f32
+
+    // A long stall delivers a pile at once; trimming works it off instead of staying behind.
+    t.lag = 1u64
+    t.run(60u32)
+    t.lag = 1000000u64
+    t.run(20u32)
+    t.lag = 1u64
+    t.run(150u32)
+    let stream: u32 = t.stream()
+    let queued: u64 = marrow.sim_audio_stream_pcm(t.bob, stream).len()
+    assert queued < 6000u64
+}
+
+test "distance decides who hears, and the server enforces it" {
+    let t: Town = Town.new(40.0f64)
+    defer Town.close(move t)
+    t.run(70u32)
+    plain(t.alice)
+    marrow.sim_set_key(t.alice, marrow.KEY_V, true)
+    t.speaking = true
+    t.run(30u32)
+    // Forty blocks is past a normal voice, so Bob's game was not even told.
+    assert peek<u64>(t.alice, |c: Client| c.talk.sent) > 10u64
+    assert peek<u64>(t.bob, |c: Client| c.ears.speakers.len()) == 0u64
+
+    // A tap in the client tick steps from normal to shout.
+    marrow.sim_tap_key(t.alice, marrow.KEY_B)
+    provide { marrow.SimHost(t.alice) } { on_client_tick() }
+    assert peek<Loudness>(t.alice, |c: Client| c.talk.loudness) == .Shout
+    t.run(30u32)
+    assert peek<u64>(t.bob, |c: Client| c.ears.speakers.len()) == 1u64
+    let near: f32 = peek<f32>(t.bob, |c: Client| c.ears.speakers[0u64].near)
+    assert near > 0.1f32 && near < 0.4f32
+}
+
+test "another dimension is out of earshot" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(t.server, |mut st: marrow.SimState| {
+        for i in 0u64..st.players.len() { if st.players[i].id == BOB { st.players[i].dim = -1i32 } }
+    })
+    t.run(70u32)
+    plain(t.alice)
+    marrow.sim_set_key(t.alice, marrow.KEY_V, true)
+    t.speaking = true
+    t.run(30u32)
+    assert peek<u64>(t.bob, |c: Client| c.ears.speakers.len()) == 0u64
+}
+
+test "voice activation sends the start of the word it noticed late" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    t.run(70u32)
+    change(t.alice, |mut s: Settings| { s.trigger = .Voice })
+    t.run(30u32)
+    assert peek<u64>(t.alice, |c: Client| c.talk.sent) == 0u64
+    t.speaking = true
+    t.run(3u32)
+    // Two frames of lead went out with the first loud one.
+    assert peek<u64>(t.alice, |c: Client| c.talk.sent) >= 3u64
+    t.run(30u32)
+    t.speaking = false
+    t.run(60u32)
+    assert !peek<bool>(t.alice, |c: Client| c.talk.sending)
+    assert !peek<bool>(t.bob, |c: Client| c.ears.speakers[0u64].talking)
+}
+
+test "muting turns the microphone off and tells listeners" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    t.run(70u32)
+    plain(t.alice)
+    marrow.sim_set_key(t.alice, marrow.KEY_V, true)
+    t.speaking = true
+    t.run(30u32)
+    assert peek<bool>(t.bob, |c: Client| c.ears.speakers[0u64].talking)
+    marrow.sim_tap_key(t.alice, marrow.KEY_M)
+    provide { marrow.SimHost(t.alice) } { on_client_tick() }
+    t.run(2u32)
+    provide { marrow.SimHost(t.alice) } {
+        assert marrow.Mic.mic_state() == marrow.MIC_CLOSED
+        assert marrow.Save.cfg_get("muted", "") == "on"
+    }
+    assert !peek<bool>(t.bob, |c: Client| c.ears.speakers[0u64].talking)
+}
+
+test "nobody around or leaving the world turns the microphone off" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    t.run(70u32)
+    assert peek<bool>(t.alice, |c: Client| c.talk.open)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(t.server, |mut st: marrow.SimState| { st.players.truncate(1u64) })
+    t.run(200u32)
+    assert !peek<bool>(t.alice, |c: Client| c.talk.open || c.company)
+
+    marrow.sim_set_player_vitals(t.alice, marrow.LOCAL_PLAYER_ID, .None)
+    t.run(2u32)
+    assert peek<Link>(t.alice, |c: Client| c.link) == .Away
+}
+
+test "a server without the mod is noticed and the microphone stays off" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = player_sim(ALICE, 0.0f64)
+    for _ in 0u32..800u32 {
+        provide { marrow.SimHost(s) } { on_frame_begin() }
+        marrow.sim_advance_frame(s)
+    }
+    assert peek<Link>(s, |c: Client| c.link) == .Silent
+    assert !peek<bool>(s, |c: Client| c.talk.open)
+    provide { marrow.SimHost(s) } { on_shutdown() }
+    marrow.sim_close(move s)
+}
+
+test "a flood from one client is cut to the pace of speech" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let _: ai.EntityId = marrow.sim_add_player(s, ALICE, 0i32, at(0.0f64))
+    let _: ai.EntityId = marrow.sim_add_player(s, BOB, 0i32, at(2.0f64))
+    provide { marrow.SimHost(s) } {
+        on_server_tick()
+        let msg: [u8; 60] = [7u8; 60]
+        write_up_header(mut msg, .Normal, false, 0u16)
+        for _ in 0u32..1000u32 { marrow.sim_push_packet(s, marrow.channel_hash(CHANNEL_UP), ALICE, msg) }
+        on_net_c2s()
+        assert outbox(s).len() == 48u64
+        // Garbage, oversized messages and strangers are ignored.
+        let huge: [u8; 300] = [2u8; 300]
+        let empty: [u8; 0] = []
+        marrow.sim_push_packet(s, marrow.channel_hash(CHANNEL_UP), BOB, huge)
+        marrow.sim_push_packet(s, marrow.channel_hash(CHANNEL_UP), BOB, empty)
+        marrow.sim_push_packet(s, marrow.channel_hash(CHANNEL_UP), 99u32, msg)
+        on_net_c2s()
+        assert outbox(s).len() == 0u64
+    }
+    provide { marrow.SimHost(s) } { on_shutdown() }
+    marrow.sim_close(move s)
+}
+
+test "more speakers than streams keeps the nearest" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    provide { marrow.SimHost(s) } {
+        let ears: Ears = Ears.new()
+        let ranges: Ranges = Ranges.new()
+        let sound: [u8; 88] = [0u8; 88]
+        let enc: murmur.Encoder = murmur.Encoder.new()
+        let still: Vec<i16> = Vec.filled<i16>(murmur.FRAME, 0i16)
+        let n: u64 = enc.encode(still.view_of(), 88u64, mut sound)
+        for i in 0u32..20u32 {
+            let up: [u8; 128] = [0u8; 128]
+            write_up_header(mut up, .Normal, false, 0u16)
+            put_bytes(mut up, UP_HEADER, sound[0u64..n])
+            let msg: [u8; 256] = [0u8; 256]
+            // Later speakers stand closer.
+            let len: u64 = relay_voice(up[0u64..UP_HEADER + n], 100u32 + i, at((30u32 - i).to_f64()), mut msg)
+            ears.hear(msg[0u64..len], at(0.0f64), ranges, Settings.new(), 5u64)
+        }
+        let open: u32 = 0u32
+        for i in 0u64..20u64 {
+            if ears.speakers[i].stream != 0u32 {
+                open += 1u32
+                assert i >= 4u64
+            }
+        }
+        assert open == marrow.AUDIO_MAX_STREAMS_PER_MOD
+        ears.clear()
+    }
+    marrow.sim_close(move s)
+}
+
+test "walls muffle by the block" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    provide { marrow.SimHost(s) } {
+        assert wall_between(0i32, at(0.5f64), at(10.5f64)) == 0.0f32
+        marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 0i32, 1u32)
+        let one: f32 = wall_between(0i32, at(0.5f64), at(10.5f64))
+        assert one > 0.4f32 && one < 0.5f32
+        marrow.WorldWrite.set_block(0i32, 6i32, 64i32, 0i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 7i32, 64i32, 0i32, 1u32)
+        assert wall_between(0i32, at(0.5f64), at(10.5f64)) > 0.8f32
+        // Behind the speaker does not count.
+        assert wall_between(0i32, at(0.5f64), at(4.5f64)) == 0.0f32
+    }
+    marrow.sim_close(move s)
+}
+
+test "loudness falls with distance and reaches zero at the edge" {
+    let last: f32 = 2.0f32
+    for d in 0u32..40u32 {
+        let v: f32 = carry(d.to_f32(), 32.0f32)
+        assert v <= last && v >= 0.0f32 && v <= 1.0f32
+        last = v
+    }
+    assert carry(1.0f32, 32.0f32) > 0.99f32
+    assert carry(31.9f32, 32.0f32) < 0.001f32
+    assert carry(32.0f32, 32.0f32) == 0.0f32
+    assert carry(1.0f32, 0.0f32) == 0.0f32
+}
+
+test "tightening shortens a tone without a click" {
+    let pcm: Vec<i16> = Vec.filled<i16>(1024u64, 0i16)
+    for i in 0u64..1024u64 { pcm[i] = ((i.to_f64() * std.f64.TAU * 150.0f64 / 48000.0f64).sin() * 12000.0f64).to_i16() }
+    let n: u64 = tighten(mut pcm)
+    assert n >= 544u64 && n <= 784u64
+    for i in 1u64..n {
+        let step: i32 = pcm[i].to_i32() - pcm[i - 1u64].to_i32()
+        // The tone itself moves at most 236 a sample.
+        assert step < 400i32 && step > -400i32
+    }
+}
+
+test "messages survive the trip and broken ones are refused" {
+    let up: [u8; 10] = [9u8; 10]
+    write_up_header(mut up, .Whisper, true, 65535u16)
+    assert is_up_voice(up)
+    let down: [u8; 64] = [0u8; 64]
+    let far: marrow.Vec3d = marrow.Vec3d { x: -29999999.25f64, y: -63.5f64, z: 29999999.75f64 }
+    let n: u64 = relay_voice(up, 0xDEADBEEFu32, far, mut down)
+    let .Some(h) = read_heard(down[0u64..n]) else {
+        assert false
+        return
+    }
+    assert h.speaker == 0xDEADBEEFu32 && h.loudness == .Whisper && h.last && h.seq == 65535u16
+    assert h.pos.x == far.x && h.pos.y == far.y && h.pos.z == far.z
+    assert down[DOWN_HEADER..n] == up[UP_HEADER..]
+    assert read_heard(down[0u64..DOWN_HEADER]) is .None
+    assert seq_ahead(65535u16, 1u16) == 2u32
+    assert !is_up_voice(up[0u64..4u64])
+
+    let hi: [u8; 6] = [0u8; 6]
+    assert write_welcome(mut hi, Ranges.new(), true) == WELCOME_BYTES
+    assert read_welcome(hi) == .Some((Ranges.new(), true))
+    hi[1u64] = PROTOCOL + 1u8
+    assert read_welcome(hi) is .None
+}
+
+test "settings are kept and broken values fall back" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    provide { marrow.SimHost(s) } {
+        assert Settings.load() == Settings.new()
+        let mine: Settings = Settings.new()
+        mine.trigger = .Voice
+        mine.gate_db = -30.0f32
+        mine.volume = 1.5f32
+        mine.keys[BIND_TALK] = 342u32
+        mine.store(Settings.new())
+        assert Settings.load() == mine
+        marrow.Save.cfg_set("gate", "loud")
+        marrow.Save.cfg_set("volume", "99999")
+        marrow.Save.cfg_set("key.talk", "-5")
+        let odd: Settings = Settings.load()
+        assert odd.gate_db == Settings.new().gate_db && odd.volume == 2.0f32
+        assert odd.keys[BIND_TALK] == marrow.KEY_V
+    }
+    marrow.sim_close(move s)
+    assert parse_range("40", 9u8) == 40u8
+    assert parse_range("0", 9u8) == 9u8
+    assert parse_range("256", 9u8) == 9u8
+    assert parse_range("x", 9u8) == 9u8
+}
+
+test "the settings screen opens from its key, changes things and binds keys" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    marrow.sim_mic_set_devices(t.alice, ["OpenAL Soft on Headset", "OpenAL Soft on Webcam"])
+    t.run(70u32)
+    marrow.sim_tap_key(t.alice, marrow.KEY_J)
+    provide { marrow.SimHost(t.alice) } {
+        on_client_tick()
+        assert marrow.Ui.gui_screen_id() == SCREEN_ID.to_u32()
+        on_hud_2d()
+        marrow.sim_advance_frame(t.alice)
+
+        marrow.sim_click(t.alice, "earshot.trigger")
+        marrow.sim_click(t.alice, "earshot.device")
+        on_hud_2d()
+        marrow.sim_advance_frame(t.alice)
+        assert marrow.Save.cfg_get("trigger", "") == "voice"
+        assert marrow.Save.cfg_get("device", "") == "OpenAL Soft on Headset"
+
+        marrow.sim_click(t.alice, "earshot.tab.2")
+        on_hud_2d()
+        marrow.sim_advance_frame(t.alice)
+        marrow.sim_click(t.alice, "earshot.key.0")
+        on_hud_2d()
+        marrow.sim_advance_frame(t.alice)
+        marrow.sim_tap_key(t.alice, 280u32)
+        on_hud_2d()
+        marrow.sim_advance_frame(t.alice)
+        assert marrow.Save.cfg_get("key.talk", "") == "280"
+        assert marrow.Ui.close_local_screen()
+        on_hud_2d()
+    }
+    assert !peek<bool>(t.alice, |c: Client| c.panel.open)
+}
+
+test "names people can read" {
+    assert key_label(86u32) == "V"
+    assert key_label(280u32) == "Caps Lock"
+    assert key_label(290u32) == "F1"
+    assert key_label(0u32) == "Not set"
+    assert short_device("OpenAL Soft on Headset") == "Headset"
+    assert short_device("OpenAL Soft on 0123456789012345678901234567890123456789") == "0123456789012345678901234567890123..."
+}

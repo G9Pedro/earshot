@@ -1,0 +1,163 @@
+/// The server half: takes each voice frame once and hands it to the players close enough to hear.
+/// Someone out of reach is never sent a byte, so no client can listen from afar.
+namespace earshot
+
+/// Most players the relay tracks, matching what Marrow mirrors.
+pub const MAX_PLAYERS: u64 = 256u64
+/// Height of the mouth above the feet, in blocks.
+pub const MOUTH: f64 = 1.55f64
+
+// A frame lasts 1024/48000 s, so an honest client sends 47 a second. The bucket allows a stall of
+// about a second to catch up.
+priv const FRAMES_PER_SECOND: f32 = 52.0f32
+priv const BURST: f32 = 48.0f32
+
+/// One player as of the latest server tick.
+@derive(Copy)
+pub struct Seat {
+    /// Entity id, which is also the player's network id.
+    pub id: u32
+    /// Dimension they are in.
+    pub dim: i32
+    /// Position of their mouth.
+    pub pos: marrow.Vec3d
+    priv allowance: f32
+    priv ready: bool
+}
+
+/// Everything the server keeps: where the players are and how fast each may talk.
+pub struct Relay {
+    /// Ranges sent to clients and enforced here.
+    pub ranges: Ranges
+    /// Players on the server.
+    pub seats: Vec<Seat>
+    priv last_ns: u64
+}
+
+/// An empty relay with default ranges.
+pub fn Relay.new() -> Relay {
+    Relay { ranges: Ranges.new(), seats: Vec.with_capacity<Seat>(16u64), last_ns: 0u64 }
+}
+
+/// Parses a range from config, 1 to 255 blocks; anything else keeps `fallback`.
+pub fn parse_range(raw: str, fallback: u8) -> u8 {
+    let b: [u8] = raw
+    if b.len() == 0u64 || b.len() > 3u64 { return fallback }
+    let n: u32 = 0u32
+    for c in b {
+        if c < '0' || c > '9' { return fallback }
+        n = n * 10u32 + (c - '0').to_u32()
+    }
+    if n < 1u32 || n > 255u32 { fallback } else { n.to_u8() }
+}
+
+/// Reads the ranges a server owner set, for example `range.shout` in `config/earshot.bcfg`.
+pub fn Relay.load(mut relay: Relay) needs { marrow.Save } {
+    let base: Ranges = Ranges.new()
+    relay.ranges = Ranges {
+        whisper: parse_range(marrow.Save.cfg_get("range.whisper", ""), base.whisper)
+        normal: parse_range(marrow.Save.cfg_get("range.normal", ""), base.normal)
+        shout: parse_range(marrow.Save.cfg_get("range.shout", ""), base.shout)
+    }
+}
+
+priv fn find_seat(seats: [Seat], id: u32) -> Option<u64> {
+    for i in 0u64..seats.len() {
+        if seats[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Refreshes the player table. Runs once a server tick, so relaying a frame costs no world lookups.
+pub fn Relay.tick(mut relay: Relay) needs { marrow.Core, marrow.WorldRead } {
+    let now: u64 = marrow.Core.wall_time_ns()
+    let gone: u64 = if relay.last_ns != 0u64 && now > relay.last_ns { now - relay.last_ns } else { 0u64 }
+    relay.last_ns = now
+    let earned: f32 = std.f32.min(1.0f32, gone.to_f32() * 1.0e-9f32) * FRAMES_PER_SECOND
+
+    let ids: [u32; 256] = [0u32; 256]
+    let n: u64 = std.num.min(marrow.WorldRead.player_list(mut ids).to_u64(), MAX_PLAYERS)
+    let i: u64 = 0u64
+    while i < relay.seats.len() {
+        let here: bool = false
+        for k in 0u64..n {
+            if ids[k] == relay.seats[i].id { here = true }
+        }
+        if here {
+            i += 1u64
+        } else {
+            relay.seats[i] = relay.seats[relay.seats.len() - 1u64]
+            relay.seats.truncate(relay.seats.len() - 1u64)
+        }
+    }
+    for k in 0u64..n {
+        let at: u64 = match find_seat(relay.seats.view_of(), ids[k]) {
+            .Some(found) => found,
+            .None => {
+                relay.seats.push(Seat {
+                    id: ids[k], dim: 0i32, pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+                    allowance: BURST, ready: false,
+                })
+                relay.seats.len() - 1u64
+            }
+        }
+        let seat: Seat = relay.seats[at]
+        seat.allowance = std.f32.min(BURST, seat.allowance + earned)
+        match marrow.WorldRead.player_pose(seat.id) {
+            .Some((feet, _yaw, _pitch)) => {
+                seat.pos = marrow.Vec3d { x: feet.x, y: feet.y + MOUTH, z: feet.z }
+                seat.dim = marrow.WorldRead.player_dim(seat.id)
+                seat.ready = true
+            }
+            .None => { seat.ready = false }
+        }
+        relay.seats[at] = seat
+    }
+}
+
+/// Squared distance between two points.
+pub fn distance_sq(a: marrow.Vec3d, b: marrow.Vec3d) -> f64 {
+    let dx: f64 = a.x - b.x
+    let dy: f64 = a.y - b.y
+    let dz: f64 = a.z - b.z
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Handles one message from `sender`.
+pub fn Relay.receive(mut relay: Relay, sender: u32, msg: [u8]) needs { marrow.Net } {
+    if msg.len() == 0u64 || sender == 0u32 { return }
+    let down: u64 = marrow.channel_hash(CHANNEL_DOWN)
+    if msg[0u64] == MSG_HELLO {
+        // Answered whatever version it names: the client compares and tells its player.
+        let hi: [u8; 6] = [0u8; 6]
+        let n: u64 = write_welcome(mut hi, relay.ranges, relay.seats.len() > 1u64)
+        let _: bool = marrow.Net.send_player(sender, down, hi[0u64..n])
+        return
+    }
+    if !is_up_voice(msg) { return }
+    let .Some(from) = find_seat(relay.seats.view_of(), sender) else { return }
+    let talker: Seat = relay.seats[from]
+    if !talker.ready || talker.allowance < 1.0f32 { return }
+    talker.allowance -= 1.0f32
+    relay.seats[from] = talker
+
+    let out: [u8; 256] = [0u8; 256]
+    let len: u64 = relay_voice(msg, sender, talker.pos, mut out)
+    let reach: f64 = relay.ranges.of(loudness_from_flags(msg[1u64])).to_f64()
+    for i in 0u64..relay.seats.len() {
+        let ear: Seat = relay.seats[i]
+        if i != from && ear.ready && ear.dim == talker.dim && distance_sq(ear.pos, talker.pos) <= reach * reach {
+            let _: bool = marrow.Net.send_player(ear.id, down, out[0u64..len])
+        }
+    }
+}
+
+/// Drains everything the clients sent.
+pub fn Relay.drain(mut relay: Relay) needs { marrow.Net } {
+    let up: u64 = marrow.channel_hash(CHANNEL_UP)
+    let buf: [u8; 256] = [0u8; 256]
+    while marrow.Net.recv(up, mut buf) is .Some((sender, len)) {
+        // Longer than the buffer means it is not ours to relay; the copy would be cut short.
+        if len.to_u64() <= buf.len() { relay.receive(sender, buf[0u64..len.to_u64()]) }
+    }
+}
