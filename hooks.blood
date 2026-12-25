@@ -37,6 +37,8 @@ pub struct Client {
     pub company: bool
     /// Whether creatures there listen, so that talking alone makes sense.
     pub creatures: bool
+    /// Whether the player holds an echo shard.
+    pub shard: bool
     /// Settings screen state.
     pub panel: Panel
     priv asked_ns: u64
@@ -58,7 +60,7 @@ pub fn State.new() -> State { State { relay: Relay.new(), client: Vec.new<Client
 /// A client with its settings loaded.
 pub fn Client.new() -> Client needs { marrow.Save } {
     let c: Client = Client {
-        settings: Settings.load(), talk: Talk.new(), ears: Ears.new(), link: .Away, ranges: Ranges.new(), company: false, creatures: false,
+        settings: Settings.load(), talk: Talk.new(), ears: Ears.new(), link: .Away, ranges: Ranges.new(), company: false, creatures: false, shard: false,
         panel: Panel.new(), asked_ns: 0u64, since_ns: 0u64, answered_ns: 0u64,
     }
     c.talk.device = marrow.Save.cfg_get("device", "")
@@ -123,6 +125,8 @@ pub fn Client.frame(mut c: Client) needs { marrow.Audio, marrow.Core, marrow.Inp
         c.ears.clear()
     }
 
+    let hand: u16 = marrow.WorldRead.player_selected_slot(marrow.LOCAL_PLAYER_ID.to_u64()).to_u16()
+    c.shard = among(marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, hand), ["minecraft:echo_shard"])
     // Muted, alone or without a server, the microphone is really off, not just ignored.
     let may: bool = c.link == .Up && c.heeded() && !c.settings.muted && !c.settings.deafened
     c.talk.hold(may || c.panel.open, now)
@@ -134,7 +138,7 @@ pub fn Client.frame(mut c: Client) needs { marrow.Audio, marrow.Core, marrow.Inp
 }
 
 /// Whether anyone or anything could hear the player.
-pub fn Client.heeded(c: Client) -> bool { c.company || c.creatures }
+pub fn Client.heeded(c: Client) -> bool { c.company || c.creatures || c.shard }
 
 priv fn pressed(code: u32) -> bool needs { marrow.Input } {
     code != 0u32 && marrow.Input.key_just_pressed(code)

@@ -387,7 +387,7 @@ pub fn Wild.tick(mut w: Wild, seats: [Seat], rules: Rules, now: u64) needs { mar
         }
     }
     w.mourn(seats, rules.last_words, now)
-    w.remember(seats, now)
+    if rules.last_words { w.remember(seats, now) } else { w.graves.clear() }
     w.haunt(seats, rules.mimics, now)
     i = 0u64
     while i < w.replays.len() {
