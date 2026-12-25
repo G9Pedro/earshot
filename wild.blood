@@ -31,6 +31,8 @@ pub struct Clip {
     pub sound: Vec<u8>
     /// How many.
     pub frames: u32
+    /// Whether mods may have the sound itself.
+    pub open: bool
     /// When it ended.
     pub ended_ns: u64
 }
@@ -52,6 +54,8 @@ pub fn Clip.ending(c: Clip, keep: u32) -> Vec<u8> {
 pub struct Shelf {
     /// Whose voice it is.
     pub player: u32
+    /// Whether they let mods have the sound itself.
+    pub open: bool
     /// Their latest sentences, oldest first.
     pub clips: Vec<Clip>
     priv tape: Vec<u8>
@@ -86,6 +90,14 @@ pub struct Replay {
     priv born_ns: u64
     /// Whom not to send it to, `0` for nobody.
     pub except: u32
+    /// The one to send it to, `0` for everyone near.
+    pub only: u32
+    // For sound that a mod hands over: whose it is, their number for it, and what makes packets of it.
+    priv by: u32
+    priv key: u32
+    priv pcm: Vec<i16>
+    priv enc: Vec<murmur.Encoder>
+    priv done: bool
     priv dim: i32
     priv pos: marrow.Vec3d
     priv sound: Vec<u8>
@@ -100,9 +112,30 @@ pub struct Replay {
 /// `sound` in the voice of `voice` as it was said, at `pos` and right now.
 pub fn Replay.new(voice: u32, source: u32, dim: i32, pos: marrow.Vec3d, move sound: Vec<u8>, now: u64) -> Replay {
     Replay {
-        voice, source, follow: ai.ENTITY_NULL, polite: false, born_ns: now, except: 0u32, dim, pos, sound: move sound, at: 0u64, sent: 0u32,
-        start_ns: now, reach: 32u8, pitch: PLAIN_PITCH, look: 0u8,
+        voice, source, follow: ai.ENTITY_NULL, polite: false, born_ns: now, except: 0u32, only: 0u32, by: 0u32, key: 0u32,
+        pcm: Vec.new<i16>(), enc: Vec.new<murmur.Encoder>(), done: false, dim, pos, sound: move sound, at: 0u64, sent: 0u32, start_ns: now,
+        reach: 32u8, pitch: PLAIN_PITCH, look: 0u8,
     }
+}
+
+/// Writes the next packet to `out` and returns its length, or `.None` when all is said.
+priv fn Replay.next(mut r: Replay, mut out: [u8]) -> Option<u64> {
+    if r.done { return .None }
+    if r.enc.len() > 0u64 {
+        let frame: [i16; 1024] = [0i16; 1024]
+        for k in 0u64..murmur.FRAME { if r.at + k < r.pcm.len() { frame[k] = r.pcm[r.at + k] } }
+        r.at += murmur.FRAME
+        r.done = r.at >= r.pcm.len()
+        return .Some(r.enc[0u64].encode(frame, FRAME_BYTES, mut out))
+    }
+    if r.at >= r.sound.len() { return .None }
+    let end: u64 = r.at + 1u64 + r.sound[r.at].to_u64()
+    if end > r.sound.len() { return .None }
+    let n: u64 = end - r.at - 1u64
+    put_bytes(mut out, 0u64, r.sound[r.at + 1u64..end])
+    r.at = end
+    r.done = end == r.sound.len()
+    .Some(n)
 }
 
 /// Everything remembered and everything being repeated.
@@ -123,8 +156,24 @@ pub fn Wild.new() -> Wild {
 }
 
 /// Starts saying something, unless too much is being said already.
-pub fn Wild.say(mut w: Wild, move r: Replay) {
-    if w.replays.len() < MOST_REPLAYS { w.replays.push(move r) }
+pub fn Wild.say(mut w: Wild, move r: Replay) -> bool {
+    if w.replays.len() >= MOST_REPLAYS { return false }
+    w.replays.push(move r)
+    true
+}
+
+/// The last thing `player` said.
+pub fn Wild.latest(w: Wild, player: u32) -> Option<Vec<u8>> {
+    for s in w.shelves {
+        if s.player == player && s.clips.len() > 0u64 { return .Some(s.clips[s.clips.len() - 1u64].sound.clone()) }
+    }
+    .None
+}
+
+/// Notes whether `player` lets mods have the sound itself.
+pub fn Wild.open(mut w: Wild, player: u32, open: bool, now: u64) {
+    let i: u64 = w.shelf(player, now)
+    w.shelves[i].open = open
 }
 
 /// A source id for something that is no entity. Entity ids count up from 1 and stay far below.
@@ -148,7 +197,7 @@ priv fn Wild.shelf(mut w: Wild, player: u32, now: u64) -> u64 {
     }
     if w.seed == 0u64 { w.seed = now | 1u64 }
     w.shelves.push(Shelf {
-        player, clips: Vec.new<Clip>(), tape: Vec.new<u8>(), frames: 0u32, spoke_ns: 0u64, fright_ns: 0u64, answer_ns: 0u64,
+        player, open: false, clips: Vec.new<Clip>(), tape: Vec.new<u8>(), frames: 0u32, spoke_ns: 0u64, fright_ns: 0u64, answer_ns: 0u64,
         was_dead: false,
     })
     w.shelves.len() - 1u64
@@ -160,7 +209,7 @@ priv fn Shelf.finish(mut s: Shelf) -> bool {
     if good {
         if s.clips.len() >= KEPT { try { let _: Clip = s.clips.remove(0u64)? } catch { std.NotFound { .. } => {} } }
         let sound: Vec<u8> = std.mem.replace<Vec<u8>>(mut s.tape, Vec.new<u8>())
-        s.clips.push(Clip { sound: move sound, frames: s.frames, ended_ns: s.spoke_ns })
+        s.clips.push(Clip { sound: move sound, frames: s.frames, open: s.open, ended_ns: s.spoke_ns })
     }
     s.tape.clear()
     s.frames = 0u32
@@ -245,7 +294,7 @@ pub fn Wild.answer(mut w: Wild, from: Seat, now: u64) needs { marrow.WorldRead }
     r.reach = manner.reach
     r.pitch = pitch_to_wire(manner.semitones + 3.0f32 * w.chance() - 1.5f32)
     r.look = manner.look.to_u8()
-    w.say(move r)
+    let _: bool = w.say(move r)
 }
 
 priv fn around(p: marrow.Vec3d, d: f64) -> marrow.Vec3d { marrow.Vec3d { x: p.x + d, y: p.y + d, z: p.z + d } }
@@ -308,7 +357,7 @@ priv fn Wild.haunt(mut w: Wild, seats: [Seat], every: u8, now: u64) needs { marr
     r.follow = beast
     // Almost right.
     r.pitch = pitch_to_wire(0.0f32 - 0.6f32 * w.chance())
-    w.say(move r)
+    let _: bool = w.say(move r)
     w.shelves[i].fright_ns = 0u64
 }
 
@@ -331,7 +380,7 @@ priv fn Wild.mourn(mut w: Wild, seats: [Seat], on: bool, now: u64) {
         let r: Replay = ghostly(s.id, w.mouth(), s.dim, s.pos, move words, now)
         r.except = s.id
         r.start_ns = now + 1_300_000_000u64
-        w.say(move r)
+        let _: bool = w.say(move r)
     }
 }
 
@@ -362,7 +411,7 @@ priv fn Wild.remember(mut w: Wild, seats: [Seat], now: u64) {
             if now >= w.graves[i].rest_ns {
                 let r: Replay = ghostly(w.graves[i].voice, w.mouth(), w.graves[i].dim, w.graves[i].pos, w.graves[i].sound.clone(), now)
                 r.reach = 12u8
-                w.say(move r)
+                let _: bool = w.say(move r)
             }
             w.graves[i].rest_ns = std.num.max(w.graves[i].rest_ns, now + GRAVE_REST)
         }
@@ -387,7 +436,7 @@ pub fn Wild.tick(mut w: Wild, seats: [Seat], rules: Rules, now: u64) needs { mar
         }
     }
     w.mourn(seats, rules.last_words, now)
-    w.remember(seats, now)
+    if rules.last_words { w.remember(seats, now) } else { w.graves.clear() }
     w.haunt(seats, rules.mimics, now)
     i = 0u64
     while i < w.replays.len() {
@@ -416,27 +465,23 @@ priv fn Wild.go_on(mut w: Wild, i: u64, seats: [Seat], now: u64) -> bool needs {
     }
     let due: u64 = (now - w.replays[i].start_ns) / FRAME_NS + AHEAD
     let down: u64 = marrow.channel_hash(CHANNEL_DOWN)
-    let out: [u8; 256] = [0u8; 256]
+    let out: [u8; 512] = [0u8; 512]
+    let sound: [u8; 256] = [0u8; 256]
     let reach: f64 = w.replays[i].reach.to_f64()
     while w.replays[i].sent.to_u64() < due {
-        let at: u64 = w.replays[i].at
-        if at >= w.replays[i].sound.len() { return false }
-        let n: u64 = w.replays[i].sound[at].to_u64()
-        let end: u64 = at + 1u64 + n
-        if end > w.replays[i].sound.len() { return false }
+        let .Some(n) = w.replays[i].next(mut sound) else { return false }
         let h: Heard = Heard {
-            speaker: w.replays[i].voice, source: w.replays[i].source, loudness: .Normal, last: end == w.replays[i].sound.len(),
+            speaker: w.replays[i].voice, source: w.replays[i].source, loudness: .Normal, last: w.replays[i].done,
             seq: (w.replays[i].sent & 0xFFFFu32).to_u16(), pos: w.replays[i].pos, reach: w.replays[i].reach, pitch: w.replays[i].pitch,
             look: w.replays[i].look,
         }
-        let len: u64 = write_heard(mut out, h, w.replays[i].sound[at + 1u64..end])
+        let len: u64 = write_heard(mut out, h, sound[0u64..n])
         for s in seats {
-            if !s.ready || s.id == w.replays[i].except { continue }
+            if !s.ready || s.id == w.replays[i].except || (w.replays[i].only != 0u32 && s.id != w.replays[i].only) { continue }
             if w.replays[i].reach == 0u8 || (s.dim == w.replays[i].dim && distance_sq(s.pos, w.replays[i].pos) <= reach * reach) {
                 let _: bool = marrow.Net.send_player(s.id, down, out[0u64..len])
             }
         }
-        w.replays[i].at = end
         w.replays[i].sent += 1u32
     }
     true

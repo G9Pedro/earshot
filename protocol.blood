@@ -29,6 +29,8 @@ pub const MAX_MESSAGE: u64 = DOWN_HEADER + murmur.MAX_PACKET
 pub const FLAG_LAST: u8 = 4u8
 /// Set by players who do not want creatures to repeat them.
 pub const FLAG_NO_COPY: u8 = 8u8
+/// Set by players who let other mods have the sound of their voice.
+pub const FLAG_OPEN: u8 = 16u8
 /// Wire value of a voice at its own pitch.
 pub const PLAIN_PITCH: u8 = 128u8
 
@@ -154,10 +156,10 @@ pub fn read_welcome(msg: [u8]) -> Option<(Ranges, bool, bool)> {
 }
 
 /// Writes the header of a client's voice message; the sound follows at `UP_HEADER`.
-/// `copy` allows creatures to repeat it.
-pub fn write_up_header(mut out: [u8], loudness: Loudness, last: bool, copy: bool, seq: u16) {
+/// `copy` allows creatures to repeat it, and `open` mods to have the sound itself.
+pub fn write_up_header(mut out: [u8], loudness: Loudness, last: bool, copy: bool, open: bool, seq: u16) {
     out[0u64] = MSG_VOICE
-    out[1u64] = loudness.to_bits() | (if last { FLAG_LAST } else { 0u8 }) | (if copy { 0u8 } else { FLAG_NO_COPY })
+    out[1u64] = loudness.to_bits() | (if last { FLAG_LAST } else { 0u8 }) | (if copy { 0u8 } else { FLAG_NO_COPY }) | (if open { FLAG_OPEN } else { 0u8 })
     put_u16(mut out, 2u64, seq)
 }
 

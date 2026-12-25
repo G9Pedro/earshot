@@ -1,0 +1,214 @@
+/// What other mods may ask of Earshot, and what it tells them. `api.blood` is their half.
+namespace earshot
+
+// Encoding costs a server tick more than anything else here.
+priv const MOST_SAYING: u64 = 8u64
+priv const MOST_UNSAID: u64 = 30u64 * 48_000u64
+priv const LONGEST_SPELL: f32 = 3600.0f32
+
+/// What one mod does to one player.
+@derive(Copy)
+pub struct Charm {
+    /// Which mod.
+    pub by: u32
+    /// Whom it is on.
+    pub player: u32
+    priv spell: VoiceSpell
+    priv until_ns: u64
+}
+
+/// Answers a call from another mod: nothing when it makes no sense, four bytes with `0` when refused.
+pub fn on_service_call(caller_slot: u32, _caller_caps: u64, service_hash: u64, op: u16, req: [u8]) -> Vec<u8> needs { marrow.Core, marrow.Save, marrow.WorldRead } {
+    let out: Vec<u8> = Vec.new<u8>()
+    if service_hash != marrow.service_hash(EARSHOT_SERVICE) || req.len() < 4u64 { return out }
+    let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return out }
+    let who: u32 = earshot_pull(req, 0u64, 4u32).to_u32()
+    if op == ASK_SAMPLES {
+        out = lease.value.relay.wild.samples(who)
+    } else {
+        earshot_push(mut out, lease.value.relay.serve(caller_slot, op, who, req[4u64..]).to_u64(), 4u32)
+    }
+    marrow.state_release<State>(move lease)
+    out
+}
+
+/// Tells every mod that listens.
+pub fn announce(events: [VoiceEvent]) needs { marrow.Core } {
+    let none: [u8; 0] = []
+    for e in events {
+        let msg: Vec<u8> = Vec.with_capacity<u8>(5u64)
+        earshot_push(mut msg, e.player.to_u64(), 4u32)
+        msg.push(e.loudness)
+        let op: u16 = match e.moment { .Began => 1u16, .Said => 2u16, .Ended => 3u16 }
+        let _: i64 = marrow.Core.service_emit(marrow.service_hash(EARSHOT_TOPIC), op, msg.view_of(), mut none)
+    }
+}
+
+priv fn yes(b: bool) -> u32 { if b { 1u32 } else { 0u32 } }
+
+priv fn Relay.serve(mut relay: Relay, by: u32, op: u16, who: u32, rest: [u8]) -> u32 needs { marrow.Core, marrow.Save, marrow.WorldRead } {
+    let now: u64 = marrow.Core.wall_time_ns()
+    match op {
+        ASK_HERE => 1u32,
+        ASK_SAY => relay.wild.speak(by, who, rest, now),
+        ASK_HUSH => {
+            relay.wild.hush(by, who)
+            1u32
+        }
+        ASK_REPEAT => {
+            let .Some(r) = placed(who, relay.wild.mouth(), rest, now) else { return 0u32 }
+            let .Some(sound) = relay.wild.latest(who) else { return 0u32 }
+            r.sound = move sound
+            r.polite = true
+            yes(relay.wild.say(move r))
+        }
+        ASK_KEEP => {
+            let shard: u64 = channel_of(rest)
+            let .Some(sound) = relay.wild.latest(who) else { return 0u32 }
+            yes(shard != 0u64 && shard_store(shard, sound.view_of()))
+        }
+        ASK_PLAY => {
+            let mouth: u32 = relay.wild.mouth()
+            let .Some(r) = placed(mouth, mouth, rest, now) else { return 0u32 }
+            r.sound = shard_voice(channel_of(rest[PLACE_BYTES..]))
+            yes(r.sound.len() > 0u64 && relay.wild.say(move r))
+        }
+        ASK_ENCHANT => relay.enchant(by, who, rest, now),
+        _ => 0u32,
+    }
+}
+
+priv fn pull_f32(b: [u8], at: u64) -> f32 { std.f32.from_bits(earshot_pull(b, at, 4u32).to_u32()) }
+
+priv fn pull_f64(b: [u8], at: u64) -> f64 { std.f64.from_bits(earshot_pull(b, at, 8u32)) }
+
+/// Something to say with the spot and the tone that `rest` starts with, still without a sound.
+priv fn placed(voice: u32, source: u32, rest: [u8], now: u64) -> Option<Replay> {
+    if rest.len() < PLACE_BYTES { return .None }
+    let pos: marrow.Vec3d = marrow.Vec3d { x: pull_f64(rest, 4u64), y: pull_f64(rest, 12u64), z: pull_f64(rest, 20u64) }
+    let r: Replay = Replay.new(voice, source, earshot_signed(rest, 0u64, 4u32).to_i32(), pos, Vec.new<u8>(), now)
+    r.follow = ai.EntityId { bits: earshot_pull(rest, 28u64, 8u32) }
+    r.only = earshot_pull(rest, 36u64, 4u32).to_u32()
+    r.pitch = pitch_to_wire(pull_f32(rest, 40u64))
+    r.reach = clamp(pull_f32(rest, 44u64), 0.0f32, 255.0f32).to_u8()
+    r.look = rest[48u64]
+    .Some(move r)
+}
+
+/// Takes sound that a mod made. Returns how many milliseconds are left to say.
+priv fn Wild.speak(mut w: Wild, by: u32, voice: u32, rest: [u8], now: u64) -> u32 {
+    let saying: u64 = 0u64
+    let at: Option<u64> = .None
+    for i in 0u64..w.replays.len() {
+        if w.replays[i].enc.len() == 0u64 { continue }
+        saying += 1u64
+        if w.replays[i].by == by && w.replays[i].key == voice && !w.replays[i].done { at = .Some(i) }
+    }
+    let mouth: u32 = w.mouth()
+    let .Some(r) = placed(mouth, mouth, rest, now) else { return 0u32 }
+    let i: u64 = match at {
+        .Some(k) => {
+            // It may have moved or changed its tone since.
+            w.replays[k].follow = r.follow
+            w.replays[k].only = r.only
+            w.replays[k].dim = r.dim
+            w.replays[k].pos = r.pos
+            w.replays[k].pitch = r.pitch
+            w.replays[k].reach = r.reach
+            w.replays[k].look = r.look
+            k
+        }
+        .None => {
+            if saying >= MOST_SAYING { return 0u32 }
+            r.by = by
+            r.key = voice
+            r.enc.push(murmur.Encoder.new())
+            if !w.say(move r) { return 0u32 }
+            w.replays.len() - 1u64
+        }
+    }
+    // What has been said makes room for what comes.
+    let from: u64 = std.num.min(w.replays[i].at, w.replays[i].pcm.len())
+    let more: u64 = (rest.len() - PLACE_BYTES) / 2u64
+    let left: u64 = w.replays[i].pcm.len() - from
+    if left + more > MOST_UNSAID { return 0u32 }
+    let pcm: Vec<i16> = Vec.with_capacity<i16>(left + more)
+    for x in w.replays[i].pcm[from..] { pcm.push(x) }
+    for k in 0u64..more { pcm.push(earshot_signed(rest, PLACE_BYTES + k * 2u64, 2u32).to_i16()) }
+    w.replays[i].pcm = move pcm
+    w.replays[i].at = 0u64
+    ((left + more) / 48u64).to_u32()
+}
+
+priv fn Wild.hush(mut w: Wild, by: u32, voice: u32) {
+    for r in mut w.replays {
+        if r.enc.len() > 0u64 && r.by == by && r.key == voice { r.pcm.clear() }
+    }
+}
+
+priv fn Relay.enchant(mut relay: Relay, by: u32, player: u32, rest: [u8], now: u64) -> u32 {
+    if rest.len() < SPELL_BYTES { return 0u32 }
+    let .Some(seat) = find_seat(relay.seats.view_of(), player) else { return 0u32 }
+    relay.seats[seat].stale = true
+    let i: u64 = 0u64
+    while i < relay.charms.len() {
+        if (relay.charms[i].by == by && relay.charms[i].player == player) || now >= relay.charms[i].until_ns {
+            relay.charms[i] = relay.charms[relay.charms.len() - 1u64]
+            relay.charms.truncate(relay.charms.len() - 1u64)
+        } else {
+            i += 1u64
+        }
+    }
+    let seconds: f32 = clamp(pull_f32(rest, 8u64), 0.0f32, LONGEST_SPELL)
+    if seconds <= 0.0f32 { return 1u32 }
+    relay.charms.push(Charm {
+        by, player, until_ns: now + (seconds * 1.0e9f32).to_u64(),
+        spell: VoiceSpell {
+            semitones: clamp(pull_f32(rest, 0u64), -24.0f32, 24.0f32), carry: clamp(pull_f32(rest, 4u64), 0.0f32, 32.0f32),
+            look: rest[12u64], mute: rest[13u64] != 0u8, line: earshot_pull(rest, 14u64, 8u32),
+        },
+    })
+    1u32
+}
+
+/// Puts every spell on `player` on top of how they sound anyway.
+pub fn Relay.bewitch(relay: Relay, mut v: Voice, player: u32, now: u64) {
+    for c in relay.charms {
+        if c.player != player || now >= c.until_ns { continue }
+        v.pitch = pitch_to_wire((v.pitch.to_f32() - PLAIN_PITCH.to_f32()) / 4.0f32 + c.spell.semitones)
+        v.carry *= c.spell.carry
+        v.look = v.look | c.spell.look
+        v.mute = v.mute || c.spell.mute
+        if c.spell.line != 0u64 { v.line = c.spell.line }
+    }
+}
+
+/// The last thing `player` said, 16 kHz and little-endian, or nothing when they did not allow it.
+priv fn Wild.samples(w: Wild, player: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for s in w.shelves {
+        let last: u64 = s.clips.len()
+        if s.player != player || !s.open || last == 0u64 || !s.clips[last - 1u64].open { continue }
+        let clip: [u8] = s.clips[last - 1u64].sound.view_of()
+        let dec: murmur.Decoder = murmur.Decoder.new()
+        let frame: Vec<i16> = Vec.filled<i16>(murmur.FRAME, 0i16)
+        // The last five samples, weighted to keep hiss from folding down into speech.
+        let near: [i32; 5] = [0i32; 5]
+        let n: u64 = 0u64
+        let at: u64 = 0u64
+        while at < clip.len() {
+            let end: u64 = at + 1u64 + clip[at].to_u64()
+            if end > clip.len() { break }
+            if !dec.decode(clip[at + 1u64..end], mut frame) { dec.conceal(mut frame) }
+            for x in frame {
+                near = [near[1u64], near[2u64], near[3u64], near[4u64], x.to_i32()]
+                n += 1u64
+                if n % 3u64 == 0u64 {
+                    earshot_push_signed(mut out, ((near[0u64] + near[4u64] + 2i32 * (near[1u64] + near[3u64]) + 3i32 * near[2u64]) / 9i32).to_i64(), 2u32)
+                }
+            }
+            at = end
+        }
+    }
+    out
+}

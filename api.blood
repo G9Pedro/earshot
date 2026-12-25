@@ -1,0 +1,244 @@
+/// Earshot for other mods. Copy this file into yours and put your own namespace in the line below.
+/// There is nothing to depend on: on a server without Earshot every call does nothing and says so.
+///
+/// All of it belongs in the server's half of a mod. Earshot is busy while it tells you about a
+/// `VoiceEvent` and refuses calls until it is done, so note what you heard and act on your next tick.
+namespace earshot
+
+/// The service Earshot provides. It keeps its shape; a new shape gets a new name.
+pub const EARSHOT_SERVICE: str = "earshot.v1"
+/// The topic for `VoiceEvent`.
+pub const EARSHOT_TOPIC: str = "earshot.v1.voices"
+
+/// Through a walkie-talkie.
+pub const VOICE_RADIO: u8 = 1u8
+/// Through a megaphone.
+pub const VOICE_HORN: u8 = 2u8
+/// Under water.
+pub const VOICE_WATER: u8 = 4u8
+/// From inside a pumpkin.
+pub const VOICE_HOLLOW: u8 = 8u8
+/// From the other side.
+pub const VOICE_GHOST: u8 = 16u8
+/// With the mouth shut.
+pub const VOICE_HUM: u8 = 64u8
+
+/// Where a voice comes from, and who may hear it.
+@derive(Copy)
+pub struct VoiceSpot {
+    /// Dimension, for a voice that stays in its place.
+    pub dim: i32
+    /// Its place.
+    pub pos: marrow.Vec3d
+    /// Bits of the `ai.EntityId` it comes out of and moves with, `0` for a place.
+    pub entity: u64
+    /// The one player who hears it, `0` for everyone near.
+    pub only: u32
+}
+
+/// A place in the world.
+pub fn VoiceSpot.at(dim: i32, pos: marrow.Vec3d) -> VoiceSpot { VoiceSpot { dim, pos, entity: 0u64, only: 0u32 } }
+
+/// The mouth of an entity: `VoiceSpot.of(id.bits)`.
+pub fn VoiceSpot.of(entity: u64) -> VoiceSpot {
+    VoiceSpot { dim: 0i32, pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, entity, only: 0u32 }
+}
+
+/// Inside the head of one player. Nobody else hears it.
+pub fn VoiceSpot.mind(player: u32) -> VoiceSpot {
+    let s: VoiceSpot = VoiceSpot.of((1u64 << 32u64) | player.to_u64())
+    s.only = player
+    s
+}
+
+/// How a voice sounds.
+@derive(Copy)
+pub struct VoiceTone {
+    /// Up or down, 24 at most either way.
+    pub semitones: f32
+    /// How far it carries in blocks, 255 at most. `0` is everywhere, in every dimension.
+    pub reach: f32
+    /// `VOICE_*` flags.
+    pub look: u8
+}
+
+/// As it was said, and as far as talking carries.
+pub fn VoiceTone.plain() -> VoiceTone { VoiceTone { semitones: 0.0f32, reach: 32.0f32, look: 0u8 } }
+
+/// What a mod does to the voice of a player. Several mods add up.
+@derive(Copy)
+pub struct VoiceSpell {
+    /// Up or down.
+    pub semitones: f32
+    /// Times as far as usual.
+    pub carry: f32
+    /// `VOICE_*` flags.
+    pub look: u8
+    /// Whether nobody around hears them. A line still does.
+    pub mute: bool
+    /// Everyone on the same line hears each other anywhere: `marrow.service_hash("red team")`, or `0`.
+    pub line: u64
+}
+
+/// No spell at all.
+pub fn VoiceSpell.none() -> VoiceSpell { VoiceSpell { semitones: 0.0f32, carry: 1.0f32, look: 0u8, mute: false, line: 0u64 } }
+
+/// What happened to a voice.
+@derive(Copy, Eq)
+pub enum VoiceMoment {
+    /// They started talking.
+    Began,
+    /// They said something that `Earshot.repeat`, `keep` and `samples` can use now. A long speech
+    /// comes in pieces of four seconds.
+    Said,
+    /// They stopped.
+    Ended,
+}
+
+/// News of a player's voice.
+@derive(Copy)
+pub struct VoiceEvent {
+    /// Who.
+    pub player: u32
+    /// What.
+    pub moment: VoiceMoment
+    /// `0` for a whisper, `1` for talking, `2` for a shout.
+    pub loudness: u8
+}
+
+/// Everything you can ask of Earshot.
+pub struct Earshot {}
+
+/// Whether Earshot runs on this server.
+pub fn Earshot.here() -> bool needs { marrow.Core } { earshot_ask(ASK_HERE, 0u32, []) != 0u32 }
+
+/// Says `pcm`, 48 kHz mono, and returns how many milliseconds are left to say, `0` when refused.
+/// `voice` is any number you like: more sound for the same one follows without a gap, so speech can
+/// be handed over as it is made. Half a minute fits.
+pub fn Earshot.say(voice: u32, spot: VoiceSpot, tone: VoiceTone, pcm: [i16]) -> u32 needs { marrow.Core } {
+    let left: u32 = 0u32
+    let at: u64 = 0u64
+    while at < pcm.len() {
+        let end: u64 = std.num.min(pcm.len(), at + 96_000u64)
+        let req: Vec<u8> = earshot_place(spot, tone)
+        for x in pcm[at..end] { earshot_push_signed(mut req, x.to_i64(), 2u32) }
+        left = earshot_ask(ASK_SAY, voice, req.view_of())
+        if left == 0u32 { return 0u32 }
+        at = end
+    }
+    left
+}
+
+/// Stops what `say` is saying as `voice`.
+pub fn Earshot.hush(voice: u32) needs { marrow.Core } { let _: u32 = earshot_ask(ASK_HUSH, voice, []) }
+
+/// Says the last thing `player` said again, from somewhere else. Refused for players who do not
+/// want to be repeated.
+pub fn Earshot.repeat(player: u32, spot: VoiceSpot, tone: VoiceTone) -> bool needs { marrow.Core } {
+    earshot_ask(ASK_REPEAT, player, earshot_place(spot, tone).view_of()) != 0u32
+}
+
+/// Saves the last thing `player` said with the world, under a name. An echo shard with that name
+/// holds the same. A world keeps the 64 latest.
+pub fn Earshot.keep(player: u32, name: str) -> bool needs { marrow.Core } { earshot_ask(ASK_KEEP, player, name) != 0u32 }
+
+/// Says what is kept under `name`.
+pub fn Earshot.play(name: str, spot: VoiceSpot, tone: VoiceTone) -> bool needs { marrow.Core } {
+    let req: Vec<u8> = earshot_place(spot, tone)
+    req.push_bytes(name)
+    earshot_ask(ASK_PLAY, 0u32, req.view_of()) != 0u32
+}
+
+/// Changes how `player` talks for so many seconds, an hour at most. Your last spell on a player
+/// replaces the one before and `0` seconds ends it, so a mod that stops never leaves one behind.
+pub fn Earshot.enchant(player: u32, spell: VoiceSpell, seconds: f32) -> bool needs { marrow.Core } {
+    let req: Vec<u8> = Vec.with_capacity<u8>(SPELL_BYTES)
+    earshot_push(mut req, std.f32.to_bits(spell.semitones).to_u64(), 4u32)
+    earshot_push(mut req, std.f32.to_bits(spell.carry).to_u64(), 4u32)
+    earshot_push(mut req, std.f32.to_bits(seconds).to_u64(), 4u32)
+    earshot_push(mut req, spell.look.to_u64(), 1u32)
+    earshot_push(mut req, if spell.mute { 1u64 } else { 0u64 }, 1u32)
+    earshot_push(mut req, spell.line, 8u32)
+    earshot_ask(ASK_ENCHANT, player, req.view_of()) != 0u32
+}
+
+/// The last thing `player` said as sound, 16 kHz mono as speech recognition likes it. Empty unless
+/// they turned on "Mods may listen to me" themselves; it is off for everyone at first.
+pub fn Earshot.samples(player: u32) -> Vec<i16> needs { marrow.Core } {
+    let raw: Vec<u8> = Vec.filled<u8>(SAMPLES_BYTES, 0u8)
+    let req: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    earshot_push(mut req, player.to_u64(), 4u32)
+    let n: i64 = marrow.Core.service_call(marrow.service_hash(EARSHOT_SERVICE), ASK_SAMPLES, req.view_of(), mut raw)
+    let out: Vec<i16> = Vec.new<i16>()
+    if n <= 0i64 { return out }
+    for i in 0u64..n.to_u64() / 2u64 { out.push(earshot_signed(raw.view_of(), i * 2u64, 2u32).to_i16()) }
+    out
+}
+
+/// Starts or stops events, which arrive in your `on_service_call`. Call it in `on_init`, and set
+/// `has_services: true` in your `marrow.blood`.
+pub fn Earshot.listen(on: bool) -> bool needs { marrow.Core } { marrow.Core.service_subscribe(marrow.service_hash(EARSHOT_TOPIC), on) }
+
+/// The event in a call to your `on_service_call`, or `.None` when it is about something else.
+pub fn Earshot.event(service_hash: u64, op: u16, req: [u8]) -> Option<VoiceEvent> {
+    if service_hash != marrow.service_hash(EARSHOT_TOPIC) || req.len() < 5u64 { return .None }
+    let moment: VoiceMoment = match op { 1u16 => .Began, 2u16 => .Said, 3u16 => .Ended, _ => return .None }
+    .Some(VoiceEvent { player: earshot_pull(req, 0u64, 4u32).to_u32(), moment, loudness: req[4u64] })
+}
+
+// ---------------------------------------------------------------------------
+// The wire. Numbers are little-endian, and every request starts with a player or a voice.
+// ---------------------------------------------------------------------------
+
+priv const ASK_HERE: u16 = 1u16
+priv const ASK_SAY: u16 = 2u16
+priv const ASK_HUSH: u16 = 3u16
+priv const ASK_REPEAT: u16 = 4u16
+priv const ASK_KEEP: u16 = 5u16
+priv const ASK_PLAY: u16 = 6u16
+priv const ASK_ENCHANT: u16 = 7u16
+priv const ASK_SAMPLES: u16 = 8u16
+// A spot and a tone: 4 + 24 + 8 + 4 and 4 + 4 + 1 bytes.
+priv const PLACE_BYTES: u64 = 49u64
+priv const SPELL_BYTES: u64 = 22u64
+priv const SAMPLES_BYTES: u64 = 131_072u64
+
+priv fn earshot_push(mut b: Vec<u8>, v: u64, bytes: u32) {
+    for i in 0u32..bytes { b.push(((v >> (i * 8u32).to_u64()) & 0xFFu64).to_u8()) }
+}
+
+priv fn earshot_pull(b: [u8], at: u64, bytes: u32) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u32..bytes { v = v | (b[at + i.to_u64()].to_u64() << (i * 8u32).to_u64()) }
+    v
+}
+
+// The bias keeps a negative number's low bytes as they are.
+priv fn earshot_push_signed(mut b: Vec<u8>, v: i64, bytes: u32) { earshot_push(mut b, (v + 4_294_967_296i64).to_u64(), bytes) }
+
+priv fn earshot_signed(b: [u8], at: u64, bytes: u32) -> i64 {
+    let v: i64 = earshot_pull(b, at, bytes).to_i64()
+    let span: i64 = 1i64 << (bytes * 8u32).to_i64()
+    if v * 2i64 >= span { v - span } else { v }
+}
+
+priv fn earshot_place(spot: VoiceSpot, tone: VoiceTone) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(PLACE_BYTES)
+    earshot_push_signed(mut b, spot.dim.to_i64(), 4u32)
+    for v in [spot.pos.x, spot.pos.y, spot.pos.z] { earshot_push(mut b, std.f64.to_bits(v), 8u32) }
+    earshot_push(mut b, spot.entity, 8u32)
+    earshot_push(mut b, spot.only.to_u64(), 4u32)
+    earshot_push(mut b, std.f32.to_bits(tone.semitones).to_u64(), 4u32)
+    earshot_push(mut b, std.f32.to_bits(tone.reach).to_u64(), 4u32)
+    b.push(tone.look)
+    b
+}
+
+priv fn earshot_ask(op: u16, who: u32, rest: [u8]) -> u32 needs { marrow.Core } {
+    let req: Vec<u8> = Vec.with_capacity<u8>(4u64 + rest.len())
+    earshot_push(mut req, who.to_u64(), 4u32)
+    req.push_bytes(rest)
+    let out: [u8; 4] = [0u8; 4]
+    if marrow.Core.service_call(marrow.service_hash(EARSHOT_SERVICE), op, req.view_of(), mut out) != 4i64 { return 0u32 }
+    earshot_pull(out, 0u64, 4u32).to_u32()
+}
