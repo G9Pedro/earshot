@@ -2,7 +2,7 @@
 namespace earshot
 
 /// Bumped whenever a message changes shape. Mismatched sides stay silent and say why.
-pub const PROTOCOL: u8 = 1u8
+pub const PROTOCOL: u8 = 2u8
 /// Channel for everything a client sends.
 pub const CHANNEL_UP: str = "earshot:up"
 /// Channel for everything the server sends.
@@ -17,8 +17,9 @@ pub const MSG_WELCOME: u8 = 3u8
 
 /// Bytes before the sound in a client's voice message: type, flags, sequence.
 pub const UP_HEADER: u64 = 4u64
-/// Bytes before the sound in a relayed voice message: type, flags, sequence, speaker, position.
-pub const DOWN_HEADER: u64 = 20u64
+/// Bytes before the sound in a relayed voice message: type, flags, sequence, speaker, source,
+/// position, reach, pitch, look.
+pub const DOWN_HEADER: u64 = 27u64
 /// Bytes in a welcome.
 pub const WELCOME_BYTES: u64 = 6u64
 /// Largest message either side accepts.
@@ -26,6 +27,10 @@ pub const MAX_MESSAGE: u64 = DOWN_HEADER + murmur.MAX_PACKET
 
 /// Set on the last frame before the speaker goes quiet, so the listener does not wait for more.
 pub const FLAG_LAST: u8 = 4u8
+/// Set by players who do not want creatures to repeat them.
+pub const FLAG_NO_COPY: u8 = 8u8
+/// Wire value of a voice at its own pitch.
+pub const PLAIN_PITCH: u8 = 128u8
 
 /// How loudly someone speaks, which decides how far they carry.
 @derive(Copy, Eq)
@@ -71,16 +76,24 @@ pub fn Ranges.of(r: Ranges, l: Loudness) -> f32 {
 /// Header of a relayed voice message.
 @derive(Copy)
 pub struct Heard {
-    /// Entity id of the speaker, filled in by the server so it cannot be forged.
+    /// Entity id of the player whose voice it is, filled in by the server so it cannot be forged.
     pub speaker: u32
+    /// What it comes out of: the player, or whatever repeats them.
+    pub source: u32
     /// Loudness in force when it was said.
     pub loudness: Loudness
     /// Whether the speaker went quiet after this frame.
     pub last: bool
     /// Counts frames, wrapping, so gaps show.
     pub seq: u16
-    /// Where the speaker's mouth was, to a sixteenth of a block.
+    /// Where the mouth was, to a sixteenth of a block.
     pub pos: marrow.Vec3d
+    /// How far it carries in blocks, `0` for everywhere.
+    pub reach: u8
+    /// How high it sounds; see `pitch_from_wire`.
+    pub pitch: u8
+    /// `murmur.LOOK_*` flags.
+    pub look: u8
 }
 
 /// Copies `src` into `out` from `at` on.
@@ -121,27 +134,30 @@ pub fn write_hello(mut out: [u8]) -> u64 {
     2u64
 }
 
-/// Writes a welcome and returns its length. `company` says whether anyone else is on the server.
-pub fn write_welcome(mut out: [u8], r: Ranges, company: bool) -> u64 {
+/// Writes a welcome and returns its length. `company` says whether anyone else is on the server and
+/// `creatures` whether the creatures there listen.
+pub fn write_welcome(mut out: [u8], r: Ranges, company: bool, creatures: bool) -> u64 {
     out[0u64] = MSG_WELCOME
     out[1u64] = PROTOCOL
     out[2u64] = r.whisper
     out[3u64] = r.normal
     out[4u64] = r.shout
-    out[5u64] = if company { 1u8 } else { 0u8 }
+    out[5u64] = (if company { 1u8 } else { 0u8 }) | (if creatures { 2u8 } else { 0u8 })
     WELCOME_BYTES
 }
 
-/// Ranges from a welcome that matches this protocol, and whether anyone else is on the server.
-pub fn read_welcome(msg: [u8]) -> Option<(Ranges, bool)> {
+/// Ranges from a welcome that matches this protocol, whether anyone else is on the server, and
+/// whether its creatures listen.
+pub fn read_welcome(msg: [u8]) -> Option<(Ranges, bool, bool)> {
     if msg.len() != WELCOME_BYTES || msg[0u64] != MSG_WELCOME || msg[1u64] != PROTOCOL { return .None }
-    .Some((Ranges { whisper: msg[2u64], normal: msg[3u64], shout: msg[4u64] }, msg[5u64] != 0u8))
+    .Some((Ranges { whisper: msg[2u64], normal: msg[3u64], shout: msg[4u64] }, (msg[5u64] & 1u8) != 0u8, (msg[5u64] & 2u8) != 0u8))
 }
 
 /// Writes the header of a client's voice message; the sound follows at `UP_HEADER`.
-pub fn write_up_header(mut out: [u8], loudness: Loudness, last: bool, seq: u16) {
+/// `copy` allows creatures to repeat it.
+pub fn write_up_header(mut out: [u8], loudness: Loudness, last: bool, copy: bool, seq: u16) {
     out[0u64] = MSG_VOICE
-    out[1u64] = loudness.to_bits() | (if last { FLAG_LAST } else { 0u8 })
+    out[1u64] = loudness.to_bits() | (if last { FLAG_LAST } else { 0u8 }) | (if copy { 0u8 } else { FLAG_NO_COPY })
     put_u16(mut out, 2u64, seq)
 }
 
@@ -151,20 +167,21 @@ pub fn is_up_voice(msg: [u8]) -> bool {
     msg.len() > UP_HEADER && msg.len() <= UP_HEADER + murmur.MAX_PACKET && msg[0u64] == MSG_VOICE
 }
 
-/// Turns a client's checked voice message into the one listeners get, and returns its length.
-pub fn relay_voice(up: [u8], speaker: u32, pos: marrow.Vec3d, mut out: [u8]) -> u64 {
-    let sound: [u8] = up[UP_HEADER..]
+/// Writes the message listeners get for one frame of `sound` and returns its length.
+pub fn write_heard(mut out: [u8], h: Heard, sound: [u8]) -> u64 {
     out[0u64] = MSG_VOICE
-    out[1u64] = up[1u64] & (3u8 | FLAG_LAST)
-    out[2u64] = up[2u64]
-    out[3u64] = up[3u64]
-    put_u32(mut out, 4u64, speaker)
-    put_coord(mut out, 8u64, pos.x)
-    put_coord(mut out, 12u64, pos.y)
-    put_coord(mut out, 16u64, pos.z)
-    let n: u64 = sound.len()
+    out[1u64] = h.loudness.to_bits() | (if h.last { FLAG_LAST } else { 0u8 })
+    put_u16(mut out, 2u64, h.seq)
+    put_u32(mut out, 4u64, h.speaker)
+    put_u32(mut out, 8u64, h.source)
+    put_coord(mut out, 12u64, h.pos.x)
+    put_coord(mut out, 16u64, h.pos.y)
+    put_coord(mut out, 20u64, h.pos.z)
+    out[24u64] = h.reach
+    out[25u64] = h.pitch
+    out[26u64] = h.look
     put_bytes(mut out, DOWN_HEADER, sound)
-    DOWN_HEADER + n
+    DOWN_HEADER + sound.len()
 }
 
 /// Header of a relayed voice message, or `.None` when it is not one. The sound follows at
@@ -173,12 +190,22 @@ pub fn read_heard(msg: [u8]) -> Option<Heard> {
     if msg.len() <= DOWN_HEADER || msg.len() > MAX_MESSAGE || msg[0u64] != MSG_VOICE { return .None }
     .Some(Heard {
         speaker: get_u32(msg, 4u64)
+        source: get_u32(msg, 8u64)
         loudness: loudness_from_flags(msg[1u64])
         last: (msg[1u64] & FLAG_LAST) != 0u8
         seq: get_u16(msg, 2u64)
-        pos: marrow.Vec3d { x: get_coord(msg, 8u64), y: get_coord(msg, 12u64), z: get_coord(msg, 16u64) }
+        pos: marrow.Vec3d { x: get_coord(msg, 12u64), y: get_coord(msg, 16u64), z: get_coord(msg, 20u64) }
+        reach: msg[24u64]
+        pitch: msg[25u64]
+        look: msg[26u64]
     })
 }
+
+/// Pitch that a wire value stands for: 1 at `PLAIN_PITCH`, an octave for every 48 steps.
+pub fn pitch_from_wire(p: u8) -> f32 { if p == PLAIN_PITCH { 1.0f32 } else { ((p.to_f32() - 128.0f32) / 48.0f32).exp2() } }
+
+/// Wire value for a shift of so many semitones, 24 at most either way.
+pub fn pitch_to_wire(semitones: f32) -> u8 { (128.5f32 + clamp(semitones, -24.0f32, 24.0f32) * 4.0f32).floor().to_u8() }
 
 /// Frames from `a` forward to `b`, counting across the wrap. Over 32767 means `b` is behind `a`.
 pub fn seq_ahead(a: u16, b: u16) -> u32 { (b.to_u32() + 65536u32 - a.to_u32()) & 0xFFFFu32 }

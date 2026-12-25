@@ -159,7 +159,8 @@ pub fn Client.status(c: Client) -> str {
             if c.talk.failed { "Microphone not available" }
             else if c.settings.deafened { "Deafened: you hear nobody, nobody hears you" }
             else if c.settings.muted { "Muted: your microphone is off" }
-            else if !c.company { "Nobody else is here, so your microphone is off" }
+            else if !c.heeded() { "Nobody else is here, so your microphone is off" }
+            else if !c.company { "Alone, but something may be listening" }
             else { "Connected" }
         }
     }
@@ -190,7 +191,7 @@ pub fn Client.draw(mut c: Client) needs { marrow.Audio, marrow.Core, marrow.Inpu
     c.draw_hud()
 }
 
-priv fn Client.draw_hud(c: Client) needs { marrow.Core, marrow.Ui } {
+priv fn Client.draw_hud(c: Client) needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
     // On a server without the mod there is nothing to show.
     if c.link != .Up { return }
     let (_vw, vh): (f32, f32) = marrow.Ui.viewport()
@@ -200,15 +201,18 @@ priv fn Client.draw_hud(c: Client) needs { marrow.Core, marrow.Ui } {
         icon(EAR_ART, x, y, GREY, true)
     } else if c.settings.muted {
         icon(MIC_ART, x, y, GREY, true)
-    } else if c.company {
+    } else if c.heeded() {
         if c.talk.failed { icon(MIC_ART, x, y, RED, true) }
         else { icon(MIC_ART, x, y, if c.talk.sending { GREEN } else { GREY }, false) }
     }
     let now: u64 = marrow.Core.wall_time_ns()
+    let tool: str = c.tool()
+    if tool.len() > 0u64 { words("earshot.tool", tool, x + 14.0f32, y - 10.0f32, GOLD) }
     let noted: bool = c.panel.loud_ns != 0u64 && now < c.panel.loud_ns + LOUD_NOTE_NS
-    if noted || c.talk.loudness != .Normal {
-        let tint: u32 = if c.talk.loudness == .Shout { GOLD } else { WHITE }
-        words("earshot.loudness", c.talk.loudness.label(), x + 14.0f32, y + 2.0f32, tint)
+    let yell: bool = c.talk.yelling && c.talk.sending
+    if noted || yell || c.talk.loudness != .Normal {
+        let now_as: Loudness = if yell { .Shout } else { c.talk.loudness }
+        words("earshot.loudness", if yell { "Yelling!" } else { now_as.label() }, x + 14.0f32, y + 2.0f32, if now_as == .Shout { GOLD } else { WHITE })
     }
 
     if !c.settings.names || c.settings.deafened { return }
@@ -235,7 +239,7 @@ priv fn Client.draw_panel(mut c: Client) needs { marrow.Audio, marrow.Input, mar
     let top: f32 = std.f32.max(2.0f32, ((vh - PANEL_H - TAB_H) * 0.5f32).floor())
     let py: f32 = top + TAB_H - 3.0f32
     kit_vanilla.container_panel_sdk(th, "earshot.panel", "", marrow.rect(px, py, PANEL_W, PANEL_H))
-    let tabs: [str; 3] = ["Voice", "Players", "Keys"]
+    let tabs: [str; 4] = ["Voice", "Fun", "Players", "Keys"]
     c.panel.tab = kit_vanilla.mc_tabs_sdk(th, "earshot.tab", tabs, c.panel.tab, marrow.rect(px + 4.0f32, top, PANEL_W - 8.0f32, TAB_H))
 
     let x: f32 = px + PAD
@@ -243,8 +247,9 @@ priv fn Client.draw_panel(mut c: Client) needs { marrow.Audio, marrow.Input, mar
     kit_vanilla.mc_label_sdk(th, "earshot.status", c.status(), x, y + 1.0f32)
     let before: Settings = c.settings
     match c.panel.tab {
-        1u32 => c.draw_players(th, x, y + 14.0f32),
-        2u32 => c.draw_keys(th, x, y + 14.0f32),
+        1u32 => c.draw_fun(th, x, y + 14.0f32),
+        2u32 => c.draw_players(th, x, y + 14.0f32),
+        3u32 => c.draw_keys(th, x, y + 14.0f32),
         _ => c.draw_voice(th, x, y + 14.0f32),
     }
     if c.settings != before { c.settings.store(before) }
@@ -329,6 +334,30 @@ pub fn short_device(name: str) -> str {
     while end > from && (raw[end] & 0xC0u8) == 0x80u8 { end -= 1u64 }
     let head: str = std.text.from_utf8_lossy(raw[from..end])
     "${head}..."
+}
+
+/// What the player talks through besides air, or `""`.
+priv fn Client.tool(c: Client) -> str needs { marrow.WorldRead } {
+    let hand: u16 = marrow.WorldRead.player_selected_slot(marrow.LOCAL_PLAYER_ID.to_u64()).to_u16()
+    for slot in [hand, 40u16] {
+        let item: marrow.StackHandle = marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, slot)
+        if is_radio(item) { return "Radio" }
+        if among(item, ["minecraft:goat_horn"]) { return "Megaphone" }
+    }
+    ""
+}
+
+priv fn Client.draw_fun(mut c: Client, th: kit_vanilla.VanillaTheme, x: f32, y: f32) needs { marrow.Ui } {
+    let w: f32 = PANEL_W - PAD * 2.0f32
+    c.settings.yell = kit_vanilla.mc_toggle_sdk(th, "earshot.yell", "Yelling carries like a shout", c.settings.yell, marrow.rect(x, y, w, ROW_H))
+    c.settings.silly = kit_vanilla.mc_toggle_sdk(th, "earshot.silly", "Potions, size and water change voices", c.settings.silly, marrow.rect(x, y + ROW, w, ROW_H))
+    c.settings.echo = kit_vanilla.mc_toggle_sdk(th, "earshot.caves", "Caves echo", c.settings.echo, marrow.rect(x, y + ROW * 2.0f32, w, ROW_H))
+    c.settings.copy = kit_vanilla.mc_toggle_sdk(th, "earshot.copy", "Creatures may repeat me", c.settings.copy, marrow.rect(x, y + ROW * 3.0f32, w, ROW_H))
+    let tips: [str; 4] = [
+        "Hold a lightning rod to use it as a radio.", "Rename it to pick a channel.", "A goat horn makes a fine megaphone.",
+        "Monsters hear you. Whisper near them.",
+    ]
+    for i in 0u64..tips.len() { kit_vanilla.mc_label_sdk(th, "earshot.tip.${i}", tips[i], x, y + ROW * 4.0f32 + 4.0f32 + i.to_f32() * 11.0f32) }
 }
 
 priv fn Client.draw_players(mut c: Client, th: kit_vanilla.VanillaTheme, x: f32, y: f32) needs { marrow.Save, marrow.Ui, marrow.WorldRead } {

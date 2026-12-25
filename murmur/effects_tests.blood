@@ -1,0 +1,94 @@
+namespace murmur
+
+/// Runs a whole signal through a fresh voicebox.
+priv fn looked(mut v: Vec<i16>, look: Look) -> Voicebox {
+    let box: Voicebox = Voicebox.new()
+    for f in 0..v.len() / FRAME { box.process(mut v.items.slice_mut(f * FRAME, (f + 1) * FRAME), look) }
+    box
+}
+
+/// How often a signal crosses zero upward each second.
+priv fn crossings(v: Vec<i16>, from: u64, to: u64) -> f32 {
+    let n: f32 = 0.0
+    for i in from + 1..to {
+        if v[i - 1] < 0i16 && v[i] >= 0i16 { n += 1.0 }
+    }
+    n * 48000.0 / (to - from).to_f32()
+}
+
+test "a plain look touches nothing" {
+    let v = talk(20, 120.0)
+    let before = v.clone()
+    let _ = looked(mut v, Look.plain())
+    for i in 0..v.len() { assert v[i] == before[i] }
+}
+
+test "pitch moves the note and keeps the length and the loudness" {
+    for want in [0.6f32, 0.8f32, 1.3f32, 1.6f32, 2.0f32] {
+        let v = sine(60, 220.0, 8000.0)
+        let _ = looked(mut v, Look { pitch: want, ..Look.plain() })
+        let hz = crossings(v, 10 * FRAME, 60 * FRAME)
+        let loud = rms(v, 10 * FRAME, 60 * FRAME) / 5657.0
+        let _ = dbg("pitch ${want}: ${hz} Hz, loudness ${loud}")
+        assert (hz / (220.0 * want) - 1.0).abs() < 0.03
+        assert (loud - 1.0).abs() < 0.12
+    }
+}
+
+test "hops do not click" {
+    let v = sine(60, 200.0, 8000.0)
+    let _ = looked(mut v, Look { pitch: 1.5, ..Look.plain() })
+    // The steepest step of a 300 Hz tone at this level is 314 a sample.
+    let worst: i32 = 0
+    for i in 10 * FRAME..60 * FRAME { worst = std.num.max(worst, (v[i].to_i32() - v[i - 1].to_i32()).abs()) }
+    let _ = dbg("worst step ${worst}")
+    assert worst < 500
+}
+
+test "every look stays in range, is heard, and ends" {
+    for flags in [LOOK_RADIO, LOOK_RADIO | LOOK_STORM, LOOK_HORN, LOOK_WATER, LOOK_HOLLOW, LOOK_GHOST] {
+        let v = talk(60, 120.0)
+        let before = level_db(rms(v, 0, v.len()))
+        let look = Look { pitch: 1.0, flags, room: 0.0 }
+        let box = looked(mut v, look)
+        let after = level_db(rms(v, 5 * FRAME, v.len()))
+        let _ = dbg("look ${flags}: ${before} dBFS in, ${after} out")
+        assert after > before - 10.0 && after < before + 14.0
+        let frames: u32 = 0
+        while box.ringing() && frames < 400 {
+            let quiet = Vec.filled<i16>(FRAME, 0)
+            box.process(mut quiet, look)
+            frames += 1
+        }
+        let _ = dbg("rang on for ${frames} frames")
+        assert frames < 200
+        assert flags != LOOK_GHOST || frames > 40
+    }
+}
+
+test "a cave rings longer than a cellar" {
+    let ends: [u32; 2] = [0, 0]
+    for k in 0..2 {
+        let look = Look { pitch: 1.0, flags: 0, room: if k == 0 { 0.2 } else { 1.0 } }
+        let v = talk(30, 120.0)
+        let box = looked(mut v, look)
+        while box.ringing() && ends[k] < 400 {
+            let quiet = Vec.filled<i16>(FRAME, 0)
+            box.process(mut quiet, look)
+            ends[k] += 1
+        }
+    }
+    let _ = dbg("cellar ${ends[0]} frames, cave ${ends[1]}")
+    assert ends[1] > ends[0] + 5 && ends[1] < 200
+}
+
+test "a radio opens and closes with a burst" {
+    let box = Voicebox.new()
+    box.squelch()
+    assert box.ringing()
+    let quiet = Vec.filled<i16>(FRAME, 0)
+    box.process(mut quiet, Look { pitch: 1.0, flags: LOOK_RADIO, room: 0.0 })
+    assert rms(quiet, 0, FRAME) > 300.0
+    for _ in 0..4 { box.process(mut quiet, Look { pitch: 1.0, flags: LOOK_RADIO, room: 0.0 }) }
+    assert !box.ringing()
+}

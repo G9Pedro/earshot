@@ -1,0 +1,413 @@
+/// What can happen to a voice after decoding: a small or big speaker, a radio, a horn, water, a
+/// pumpkin on the head, the way back from the dead, and the room it all rings in.
+namespace murmur
+
+/// Through a walkie-talkie: narrow, driven and a little noisy.
+pub const LOOK_RADIO: u32 = 1u32
+/// Through a goat horn: all throat, very loud.
+pub const LOOK_HORN: u32 = 2u32
+/// Under water: dull, wobbling, with bubbles.
+pub const LOOK_WATER: u32 = 4u32
+/// Inside a pumpkin or another head.
+pub const LOOK_HOLLOW: u32 = 8u32
+/// From someone who just died.
+pub const LOOK_GHOST: u32 = 16u32
+/// Thunder on the radio: crackle.
+pub const LOOK_STORM: u32 = 32u32
+
+// ---------------------------------------------------------------------------
+// Pitch
+// ---------------------------------------------------------------------------
+
+priv const RING: u64 = 8192u64
+priv const RING_MASK: u64 = 8191u64
+// The reading head stays between these many samples behind the newest one.
+priv const NEAREST: f64 = 480.0f64
+priv const FARTHEST: f64 = 1900.0f64
+priv const START_BEHIND: f64 = 960.0f64
+priv const BLEND: u32 = 320u32
+priv const LAG_LEAST: u64 = 240u64
+priv const LAG_MOST: u64 = 960u64
+priv const MATCH: u64 = 400u64
+
+/// Makes a voice higher or lower without making it faster or slower. It reads the sound at another
+/// speed, and hops by whole pitch periods whenever it runs too far ahead or behind.
+pub struct Shifter {
+    priv ring: Vec<f32>
+    priv wrote: u64
+    priv at: f64
+    priv old: f64
+    priv fade: u32
+}
+
+/// A shifter that has heard nothing.
+pub fn Shifter.new() -> Shifter {
+    Shifter { ring: Vec.filled<f32>(RING, 0.0f32), wrote: RING, at: RING.to_f64() - START_BEHIND, old: 0.0, fade: 0u32 }
+}
+
+@inline
+priv fn Shifter.sample(s: Shifter, i: u64) -> f32 { s.ring[i & RING_MASK] }
+
+/// Cubic interpolation, so that a shifted voice keeps its sparkle.
+@inline
+priv fn Shifter.peek(s: Shifter, at: f64) -> f32 {
+    let i: u64 = at.to_u64()
+    let t: f32 = (at - i.to_f64()).to_f32()
+    let a: f32 = s.sample(i - 1u64)
+    let b: f32 = s.sample(i)
+    let c: f32 = s.sample(i + 1u64)
+    let d: f32 = s.sample(i + 2u64)
+    b + 0.5f32 * t * (c - a + t * (2.0f32 * a - 5.0f32 * b + 4.0f32 * c - d + t * (3.0f32 * (b - c) + d - a)))
+}
+
+/// How well the sound at `x` matches the sound at `y`, from -1 to 1, looking at every `stride`th sample.
+priv fn Shifter.alike(s: Shifter, x: u64, y: u64, stride: u64) -> f32 {
+    let dot: f32 = 0.0f32
+    let ea: f32 = 1.0e-9f32
+    let eb: f32 = 1.0e-9f32
+    let i: u64 = 0u64
+    while i < MATCH {
+        let a: f32 = s.sample(x + i)
+        let b: f32 = s.sample(y + i)
+        dot += a * b
+        ea += a * a
+        eb += b * b
+        i += stride
+    }
+    dot / (ea * eb).sqrt()
+}
+
+priv fn Shifter.hop(mut s: Shifter, back: bool) {
+    let here: u64 = s.at.to_u64()
+    let best: u64 = LAG_LEAST
+    let score: f32 = -2.0f32
+    let lag: u64 = LAG_LEAST
+    while lag <= LAG_MOST {
+        let v: f32 = s.alike(here, if back { here - lag } else { here + lag }, 5u64)
+        if v > score {
+            score = v
+            best = lag
+        }
+        lag += 6u64
+    }
+    let around: u64 = best
+    lag = around - 5u64
+    while lag <= around + 5u64 {
+        let v: f32 = s.alike(here, if back { here - lag } else { here + lag }, 2u64)
+        if lag == around - 5u64 || v > score {
+            score = v
+            best = lag
+        }
+        lag += 1u64
+    }
+    s.old = s.at
+    s.at = if back { s.at - best.to_f64() } else { s.at + best.to_f64() }
+    s.fade = BLEND
+}
+
+/// Shifts one block in place. `ratio` 2 is an octave up, 0.5 an octave down. The sound comes out
+/// 10 to 40 ms late.
+pub fn Shifter.process(mut s: Shifter, mut pcm: [f32], ratio: f32) {
+    let step: f64 = tame(ratio, 0.4, 2.2).to_f64()
+    for i in 0u64..pcm.len() {
+        s.ring[s.wrote & RING_MASK] = pcm[i]
+        s.wrote += 1u64
+        if s.fade == 0u32 {
+            let behind: f64 = s.wrote.to_f64() - s.at
+            if step > 1.0f64 && behind < NEAREST { s.hop(true) }
+            if step < 1.0f64 && behind > FARTHEST { s.hop(false) }
+        }
+        let v: f32 = s.peek(s.at)
+        if s.fade > 0u32 {
+            let t: f32 = s.fade.to_f32() / BLEND.to_f32()
+            v += (s.peek(s.old) - v) * t
+            s.old += step
+            s.fade -= 1u32
+        }
+        s.at += step
+        pcm[i] = v
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filters and rooms
+// ---------------------------------------------------------------------------
+
+/// A second-order filter.
+@derive(Copy)
+priv struct Biquad {
+    b0: f32
+    b1: f32
+    b2: f32
+    a1: f32
+    a2: f32
+    z1: f32
+    z2: f32
+}
+
+priv enum Shape { Low, High, Bell }
+
+priv fn biquad(shape: Shape, hz: f32, q: f32, db: f32) -> Biquad {
+    let w: f32 = std.f32.TAU * hz / 48000.0f32
+    let c: f32 = w.cos()
+    let al: f32 = w.sin() / (2.0f32 * q)
+    let a: f32 = db_to_gain(db * 0.5f32)
+    let (b0, b1, b2, a0, a2): (f32, f32, f32, f32, f32) = match shape {
+        .Low => ((1.0f32 - c) * 0.5f32, 1.0f32 - c, (1.0f32 - c) * 0.5f32, 1.0f32 + al, 1.0f32 - al),
+        .High => ((1.0f32 + c) * 0.5f32, 0.0f32 - 1.0f32 - c, (1.0f32 + c) * 0.5f32, 1.0f32 + al, 1.0f32 - al),
+        .Bell => (1.0f32 + al * a, -2.0f32 * c, 1.0f32 - al * a, 1.0f32 + al / a, 1.0f32 - al / a),
+    }
+    Biquad { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: -2.0f32 * c / a0, a2: a2 / a0, z1: 0.0f32, z2: 0.0f32 }
+}
+
+@inline
+priv fn Biquad.run(mut f: Biquad, x: f32) -> f32 {
+    let y: f32 = f.b0 * x + f.z1
+    f.z1 = f.b1 * x - f.a1 * y + f.z2
+    f.z2 = f.b2 * x - f.a2 * y
+    y
+}
+
+priv const COMBS: [u64; 4] = [1693u64, 1759u64, 1622u64, 1547u64]
+priv const PASSES: [u64; 2] = [605u64, 480u64]
+
+/// A small reverb.
+priv struct Room {
+    combs: [Vec<f32>; 4]
+    passes: [Vec<f32>; 2]
+    at: [u64; 6]
+    damp: [f32; 4]
+    energy: f32
+}
+
+priv fn Room.new() -> Room {
+    Room {
+        combs: [
+            Vec.filled<f32>(COMBS[0u64], 0.0f32), Vec.filled<f32>(COMBS[1u64], 0.0f32),
+            Vec.filled<f32>(COMBS[2u64], 0.0f32), Vec.filled<f32>(COMBS[3u64], 0.0f32),
+        ]
+        passes: [Vec.filled<f32>(PASSES[0u64], 0.0f32), Vec.filled<f32>(PASSES[1u64], 0.0f32)]
+        at: [0u64; 6], damp: [0.0f32; 4], energy: 0.0f32,
+    }
+}
+
+/// The room's answer to one sample. `keep` is how much of it survives each trip, below 1.
+@inline
+priv fn Room.run(mut r: Room, x: f32, keep: f32) -> f32 {
+    let sum: f32 = 0.0f32
+    for k in 0u64..4u64 {
+        let i: u64 = r.at[k]
+        let v: f32 = r.combs[k][i]
+        sum += v
+        // Walls take the highs first. The tiny offset keeps the tail out of slow denormals.
+        r.damp[k] = v * 0.62f32 + r.damp[k] * 0.38f32 + 1.0e-20f32
+        r.combs[k][i] = x + r.damp[k] * keep
+        r.at[k] = if i + 1u64 >= COMBS[k] { 0u64 } else { i + 1u64 }
+    }
+    let y: f32 = sum * 0.25f32
+    for k in 0u64..2u64 {
+        let i: u64 = r.at[4u64 + k]
+        let v: f32 = r.passes[k][i]
+        r.passes[k][i] = y + v * 0.5f32
+        y = v - y * 0.5f32
+        r.at[4u64 + k] = if i + 1u64 >= PASSES[k] { 0u64 } else { i + 1u64 }
+    }
+    y
+}
+
+// ---------------------------------------------------------------------------
+// All together
+// ---------------------------------------------------------------------------
+
+/// How a voice should sound right now.
+@derive(Copy, Eq)
+pub struct Look {
+    /// 1 as spoken, 2 an octave up.
+    pub pitch: f32
+    /// `LOOK_*` flags.
+    pub flags: u32
+    /// The room around, 0 for open air to 1 for a great cave.
+    pub room: f32
+}
+
+/// As spoken.
+pub fn Look.plain() -> Look { Look { pitch: 1.0f32, flags: 0u32, room: 0.0f32 } }
+
+/// Everything between the decoder and the ear, for one voice.
+pub struct Voicebox {
+    priv work: Vec<f32>
+    priv shift: Vec<Shifter>
+    priv chain: [Biquad; 3]
+    priv used: u64
+    priv built: u32
+    priv line: Vec<f32>
+    priv line_at: u64
+    priv wave: f32
+    priv seed: u32
+    priv click: u32
+    priv spark: f32
+    priv bubble: f32
+    priv bubble_hz: f32
+    priv loud: f32
+    priv room: Vec<Room>
+    priv wet: f32
+}
+
+/// A voicebox that leaves everything as it is. The big parts come when they are first needed.
+pub fn Voicebox.new() -> Voicebox {
+    let still: Biquad = Biquad { b0: 1.0f32, b1: 0.0f32, b2: 0.0f32, a1: 0.0f32, a2: 0.0f32, z1: 0.0f32, z2: 0.0f32 }
+    Voicebox {
+        work: Vec.new<f32>(), shift: Vec.new<Shifter>(), chain: [still; 3], used: 0u64, built: 0u32, line: Vec.new<f32>(),
+        line_at: 0u64, wave: 0.0f32, seed: 0x9E3779B9u32, click: 0u32, spark: 0.0f32, bubble: 0.0f32, bubble_hz: 0.0f32,
+        loud: 0.0f32, room: Vec.new<Room>(), wet: 0.0f32,
+    }
+}
+
+/// Starts afresh, for the first word after a silence. A room that still rings goes on.
+pub fn Voicebox.reset(mut v: Voicebox) {
+    v.shift.clear()
+    v.built = 0u32
+    v.used = 0u64
+    v.spark = 0.0f32
+    v.bubble = 0.0f32
+    v.loud = 0.0f32
+}
+
+/// The short burst of noise as a radio opens or closes.
+pub fn Voicebox.squelch(mut v: Voicebox) { v.click = 2200u32 }
+
+/// Whether something still rings that has not been played.
+pub fn Voicebox.ringing(v: Voicebox) -> bool {
+    v.click > 0u32 || (v.room.len() > 0u64 && v.room[0u64].energy > 0.002f32)
+}
+
+/// Even noise from -1 to 1.
+@inline
+priv fn Voicebox.noise(mut v: Voicebox) -> f32 {
+    v.seed = v.seed ^ (v.seed << 13u32)
+    v.seed = v.seed ^ (v.seed >> 17u32)
+    v.seed = v.seed ^ (v.seed << 5u32)
+    v.seed.to_f32() / 2147483648.0f32 - 1.0f32
+}
+
+/// Presses a signal toward full scale without ever passing it.
+@inline
+priv fn drive(x: f32, gain: f32) -> f32 {
+    let y: f32 = x * gain
+    y / (1.0f32 + y.abs())
+}
+
+priv fn Voicebox.build(mut v: Voicebox, flags: u32) {
+    v.built = flags
+    v.used = 0u64
+    let want: [Biquad; 3] = v.chain
+    if (flags & LOOK_RADIO) != 0u32 {
+        want = [biquad(.High, 420.0f32, 0.8f32, 0.0f32), biquad(.Bell, 1700.0f32, 1.2f32, 7.0f32), biquad(.Low, 2900.0f32, 0.8f32, 0.0f32)]
+        v.used = 3u64
+    } else if (flags & LOOK_HORN) != 0u32 {
+        want = [biquad(.High, 380.0f32, 0.9f32, 0.0f32), biquad(.Bell, 1150.0f32, 2.0f32, 10.0f32), biquad(.Low, 4200.0f32, 0.7f32, 0.0f32)]
+        v.used = 3u64
+    } else if (flags & LOOK_WATER) != 0u32 {
+        want = [biquad(.Low, 620.0f32, 0.9f32, 0.0f32), biquad(.Low, 900.0f32, 0.7f32, 0.0f32), want[2u64]]
+        v.used = 2u64
+    } else if (flags & LOOK_HOLLOW) != 0u32 {
+        want = [biquad(.Low, 2300.0f32, 0.8f32, 0.0f32), biquad(.Bell, 480.0f32, 2.5f32, 8.0f32), want[2u64]]
+        v.used = 2u64
+    } else if (flags & LOOK_GHOST) != 0u32 {
+        want = [biquad(.High, 260.0f32, 0.7f32, 0.0f32), biquad(.Low, 2600.0f32, 0.7f32, 0.0f32), want[2u64]]
+        v.used = 2u64
+    }
+    v.chain = want
+}
+
+/// Reads the short delay line `behind` samples back.
+@inline
+priv fn Voicebox.line_back(v: Voicebox, behind: f32) -> f32 {
+    let at: f32 = v.line_at.to_f32() + 1024.0f32 - behind
+    let i: u64 = at.to_u64()
+    let t: f32 = at - i.to_f32()
+    let a: f32 = v.line[i & 1023u64]
+    let b: f32 = v.line[(i + 1u64) & 1023u64]
+    a + (b - a) * t
+}
+
+/// Changes one block in place. With a plain look and nothing ringing it touches no sample.
+pub fn Voicebox.process(mut v: Voicebox, mut pcm: [i16], look: Look) {
+    let n: u64 = pcm.len()
+    let goal: f32 = if (look.flags & LOOK_GHOST) != 0u32 { 0.75f32 } else { tame(look.room, 0.0, 1.0) * 0.42f32 }
+    let shifting: bool = look.pitch != 1.0f32 || v.shift.len() > 0u64
+    let roomy: bool = goal > 0.0f32 || v.wet > 0.0f32 || v.ringing()
+    if n == 0u64 || (!shifting && look.flags == 0u32 && !roomy) { return }
+
+    v.work.clear()
+    for x in pcm { v.work.push(x.to_f32() / 32768.0f32) }
+    if shifting {
+        // Once on it stays on until the next silence, since taking it out would skip.
+        if v.shift.len() == 0u64 { v.shift.push(Shifter.new()) }
+        v.shift[0u64].process(mut v.work, look.pitch)
+    }
+    if look.flags != v.built { v.build(look.flags) }
+    let radio: bool = (look.flags & LOOK_RADIO) != 0u32
+    let storm: bool = (look.flags & LOOK_STORM) != 0u32
+    let horn: bool = !radio && (look.flags & LOOK_HORN) != 0u32
+    let water: bool = !radio && !horn && (look.flags & LOOK_WATER) != 0u32
+    let hollow: bool = !radio && !horn && !water && (look.flags & LOOK_HOLLOW) != 0u32
+    if (water || hollow) && v.line.len() == 0u64 { v.line = Vec.filled<f32>(1024u64, 0.0f32) }
+    if roomy && v.room.len() == 0u64 { v.room.push(Room.new()) }
+    let keep: f32 = if (look.flags & LOOK_GHOST) != 0u32 { 0.93f32 } else { 0.70f32 + 0.22f32 * tame(look.room, 0.0, 1.0) }
+    let glide: f32 = (goal - v.wet) / n.to_f32()
+    let ring: f32 = 0.0f32
+
+    for i in 0u64..n {
+        let x: f32 = v.work[i]
+        if radio { x += v.noise() * 0.0025f32 }
+        for k in 0u64..v.used { x = v.chain[k].run(x) }
+        if radio {
+            x = drive(x, 5.0f32) * 0.42f32
+            if storm {
+                if v.noise() > 0.99985f32 { v.spark = 0.55f32 }
+                x += v.noise() * v.spark
+                v.spark *= 0.9992f32
+            }
+        } else if horn {
+            x = drive(x, 9.0f32) * 0.62f32
+        } else if water {
+            v.loud += (x.abs() - v.loud) * 0.0006f32
+            v.line[v.line_at] = x
+            v.wave += 4.3f32 / 48000.0f32
+            if v.wave >= 1.0f32 { v.wave -= 1.0f32 }
+            x = 1.7f32 * v.line_back(260.0f32 + 190.0f32 * (v.wave * std.f32.TAU).sin())
+            v.line_at = (v.line_at + 1u64) & 1023u64
+            // Now and then a bubble: a short chirp upward, only while there is breath behind it.
+            if v.bubble <= 0.0f32 && v.loud > 0.01f32 && v.noise() > 0.9997f32 {
+                v.bubble = 1.0f32
+                v.bubble_hz = 320.0f32 + 260.0f32 * v.noise().abs()
+            }
+            if v.bubble > 0.0f32 {
+                let done: f32 = 1.0f32 - v.bubble
+                let turns: f32 = v.bubble_hz * 0.075f32 * done * (1.0f32 + done)
+                x += (turns * std.f32.TAU).sin() * v.bubble * done * 0.5f32 * std.f32.min(0.2f32, v.loud * 2.5f32)
+                v.bubble -= 1.0f32 / 3600.0f32
+            }
+        } else if hollow {
+            // The sound comes back off the inside of the shell.
+            let y: f32 = x + v.line_back(141.0f32) * 0.58f32
+            v.line[v.line_at] = y
+            v.line_at = (v.line_at + 1u64) & 1023u64
+            x = y * 0.62f32
+        }
+        if v.click > 0u32 {
+            v.click -= 1u32
+            x += v.noise() * 0.07f32
+        }
+        if roomy {
+            v.wet += glide
+            let back: f32 = v.room[0u64].run(x, keep)
+            ring = std.f32.max(ring, back.abs())
+            x = x * (1.0f32 - 0.35f32 * v.wet) + back * v.wet * 1.6f32
+        }
+        pcm[i] = to_pcm(tame(x, -0.98, 0.98) * 32768.0f32)
+    }
+    v.wet = goal
+    if v.room.len() > 0u64 { v.room[0u64].energy = ring * std.f32.max(goal, 0.0f32) }
+}

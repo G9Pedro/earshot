@@ -7,6 +7,7 @@ Package {
         Dep { name: "murmur", caps: [], source: .Path { path: "murmur" } },
         Dep { name: "marrow", caps: [] },
         Dep { name: "kit_vanilla", caps: [] },
-        Dep { name: "ai", caps: [] }
+        Dep { name: "ai", caps: [] },
+        Dep { name: "prim", caps: [] }
     ]
 }

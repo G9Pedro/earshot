@@ -11,6 +11,40 @@ priv const RETRY_NS: u64 = 3_000_000_000u64
 // After a long stall, old sound is worth less than being on time.
 priv const MOST_BEHIND: u32 = 12u32
 
+/// Tells yelling from talking, whatever the microphone: it learns how loud this player usually is.
+pub struct Yell {
+    priv usual: f32
+    priv now_db: f32
+    priv learned: f32
+    priv until_ns: u64
+}
+
+priv const FRAME_SECONDS: f32 = 0.0213333f32
+priv const YELL_DB: f32 = 9.0f32
+priv const YELL_HOLD_NS: u64 = 800_000_000u64
+
+/// One that has not heard the player yet.
+pub fn Yell.new() -> Yell { Yell { usual: 0.0f32, now_db: -60.0f32, learned: 0.0f32, until_ns: 0u64 } }
+
+/// Takes the level of one frame, before any automatic gain, and returns whether this is a yell.
+pub fn Yell.hear(mut y: Yell, db: f32, speaking: bool, now: u64) -> bool {
+    y.now_db += (db - y.now_db) * 0.2f32
+    if speaking {
+        if y.learned < 1.5f32 {
+            // The first second and a half of talk says what is usual.
+            y.usual = (y.usual * y.learned + db * FRAME_SECONDS) / (y.learned + FRAME_SECONDS)
+            y.learned += FRAME_SECONDS
+        } else if y.now_db > y.usual + YELL_DB {
+            y.until_ns = now + YELL_HOLD_NS
+            // Slowly believe that someone is just loud today.
+            y.usual += (db - y.usual) * 0.001f32
+        } else {
+            y.usual += (db - y.usual) * 0.004f32
+        }
+    }
+    now < y.until_ns
+}
+
 /// State of the player's own voice.
 pub struct Talk {
     priv enc: murmur.Encoder
@@ -32,6 +66,10 @@ pub struct Talk {
     pub failed: bool
     /// Whether frames are going out.
     pub sending: bool
+    priv yell: Yell
+    priv copy: bool
+    /// Whether the player is yelling right now.
+    pub yelling: bool
     /// Loudness in force.
     pub loudness: Loudness
     /// Latest microphone level in dBFS.
@@ -46,6 +84,7 @@ pub fn Talk.new() -> Talk {
         enc: murmur.Encoder.new(), chain: murmur.MicChain.new(), pcm: Vec.filled<i16>(murmur.FRAME, 0i16), fill: 0u64,
         lead: [[0u8; 88]; 2], lead_len: [0u64; 2], lead_n: 0u64, seq: 0u16, held_ns: 0u64, retry_ns: 0u64,
         device: "", open: false, failed: false, sending: false, loudness: .Normal, level_db: -120.0f32, sent: 0u64,
+        yell: Yell.new(), copy: true, yelling: false,
     }
 }
 
@@ -94,7 +133,7 @@ priv fn Talk.rest(mut t: Talk) {
 
 priv fn Talk.ship(mut t: Talk, sound: [u8], last: bool) needs { marrow.Net } {
     let msg: [u8; 256] = [0u8; 256]
-    write_up_header(mut msg, t.loudness, last, t.seq)
+    write_up_header(mut msg, if t.yelling { .Shout } else { t.loudness }, last, t.copy, t.seq)
     let n: u64 = UP_HEADER + sound.len()
     put_bytes(mut msg, UP_HEADER, sound)
     let _: bool = marrow.Net.send_server(marrow.channel_hash(CHANNEL_UP), msg[0u64..n])
@@ -128,6 +167,9 @@ pub fn Talk.pump(mut t: Talk, s: Settings, key: bool, may: bool, echo: u32, now:
         t.fill = 0u64
         let level: murmur.MicLevel = t.chain.process(mut t.pcm, cfg)
         t.level_db = level.rms_db
+        // The gate stays open for a moment after a word; that silence says nothing about loudness.
+        t.yelling = t.yell.hear(level.rms_db, level.speaking && level.rms_db > s.gate_db - 6.0f32, now) && s.yell
+        t.copy = s.copy
         if echo != 0u32 { let _: u32 = marrow.Audio.stream_write(echo, t.pcm.view_of()) }
 
         // Every frame is encoded, sent or not: the codec's window needs the frame before.

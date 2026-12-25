@@ -11,6 +11,9 @@ pub const MOUTH: f64 = 1.55f64
 // about a second to catch up.
 priv const FRAMES_PER_SECOND: f32 = 52.0f32
 priv const BURST: f32 = 48.0f32
+priv const NOISE_EVERY_NS: u64 = 500_000_000u64
+// Ticks between two looks at what a player holds and wears.
+priv const LOOK_EVERY: u64 = 4u64
 
 /// One player as of the latest server tick.
 @derive(Copy)
@@ -21,6 +24,11 @@ pub struct Seat {
     pub dim: i32
     /// Position of their mouth.
     pub pos: marrow.Vec3d
+    /// Where they look, in degrees.
+    pub yaw: f32
+    /// How they sound.
+    pub voice: Voice
+    priv noise_ns: u64
     priv allowance: f32
     priv ready: bool
 }
@@ -29,14 +37,21 @@ pub struct Seat {
 pub struct Relay {
     /// Ranges sent to clients and enforced here.
     pub ranges: Ranges
+    /// What else may happen to a voice here.
+    pub rules: Rules
+    /// What creatures remember and repeat.
+    pub wild: Wild
     /// Players on the server.
     pub seats: Vec<Seat>
     priv last_ns: u64
+    priv ticks: u64
 }
 
 /// An empty relay with default ranges.
 pub fn Relay.new() -> Relay {
-    Relay { ranges: Ranges.new(), seats: Vec.with_capacity<Seat>(16u64), last_ns: 0u64 }
+    Relay {
+        ranges: Ranges.new(), rules: Rules.new(), wild: Wild.new(), seats: Vec.with_capacity<Seat>(16u64), last_ns: 0u64, ticks: 0u64,
+    }
 }
 
 /// Parses a range from config, 1 to 255 blocks; anything else keeps `fallback`.
@@ -51,8 +66,9 @@ pub fn parse_range(raw: str, fallback: u8) -> u8 {
     if n < 1u32 || n > 255u32 { fallback } else { n.to_u8() }
 }
 
-/// Reads the ranges a server owner set, for example `range.shout` in `config/earshot.bcfg`.
+/// Reads what a server owner set, for example `range.shout` in `config/earshot.bcfg`.
 pub fn Relay.load(mut relay: Relay) needs { marrow.Save } {
+    relay.rules = Rules.load()
     let base: Ranges = Ranges.new()
     relay.ranges = Ranges {
         whisper: parse_range(marrow.Save.cfg_get("range.whisper", ""), base.whisper)
@@ -69,10 +85,11 @@ priv fn find_seat(seats: [Seat], id: u32) -> Option<u64> {
 }
 
 /// Refreshes the player table. Runs once a server tick, so relaying a frame costs no world lookups.
-pub fn Relay.tick(mut relay: Relay) needs { marrow.Core, marrow.WorldRead } {
+pub fn Relay.tick(mut relay: Relay) needs { marrow.Core, marrow.Net, marrow.WorldRead } {
     let now: u64 = marrow.Core.wall_time_ns()
     let gone: u64 = if relay.last_ns != 0u64 && now > relay.last_ns { now - relay.last_ns } else { 0u64 }
     relay.last_ns = now
+    relay.ticks += 1u64
     let earned: f32 = std.f32.min(1.0f32, gone.to_f32() * 1.0e-9f32) * FRAMES_PER_SECOND
 
     let ids: [u32; 256] = [0u32; 256]
@@ -96,7 +113,7 @@ pub fn Relay.tick(mut relay: Relay) needs { marrow.Core, marrow.WorldRead } {
             .None => {
                 relay.seats.push(Seat {
                     id: ids[k], dim: 0i32, pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
-                    allowance: BURST, ready: false,
+                    yaw: 0.0f32, voice: Voice.new(), noise_ns: 0u64, allowance: BURST, ready: false,
                 })
                 relay.seats.len() - 1u64
             }
@@ -104,15 +121,18 @@ pub fn Relay.tick(mut relay: Relay) needs { marrow.Core, marrow.WorldRead } {
         let seat: Seat = relay.seats[at]
         seat.allowance = std.f32.min(BURST, seat.allowance + earned)
         match marrow.WorldRead.player_pose(seat.id) {
-            .Some((feet, _yaw, _pitch)) => {
+            .Some((feet, yaw, _pitch)) => {
                 seat.pos = marrow.Vec3d { x: feet.x, y: feet.y + MOUTH, z: feet.z }
+                seat.yaw = yaw
                 seat.dim = marrow.WorldRead.player_dim(seat.id)
+                if !seat.ready || (relay.ticks + k) % LOOK_EVERY == 0u64 { seat.voice = Voice.of(seat.id, seat.dim, seat.pos, relay.rules) }
                 seat.ready = true
             }
             .None => { seat.ready = false }
         }
         relay.seats[at] = seat
     }
+    relay.wild.tick(relay.seats.view_of(), relay.rules, now)
 }
 
 /// Squared distance between two points.
@@ -123,37 +143,89 @@ pub fn distance_sq(a: marrow.Vec3d, b: marrow.Vec3d) -> f64 {
     dx * dx + dy * dy + dz * dz
 }
 
+/// How far `talker` carries at loudness `l`, in blocks.
+priv fn Relay.reach(relay: Relay, talker: Seat, l: Loudness) -> u8 {
+    let blocks: f32 = relay.ranges.of(l)
+    if (talker.voice.look.to_u32() & murmur.LOOK_HORN) != 0u32 { blocks *= 3.0f32 }
+    std.f32.min(255.0f32, blocks).to_u8()
+}
+
+/// Lets the creatures around hear `talker`. A whisper is safe.
+priv fn Relay.disturb(relay: Relay, talker: Seat, l: Loudness) needs { marrow.WorldWrite } {
+    let horn: bool = (talker.voice.look.to_u32() & murmur.LOOK_HORN) != 0u32
+    if l == .Whisper && !horn { return }
+    let loud: bool = horn || l == .Shout
+    // Sculk tells these apart: a calibrated sensor on 15 waits for a shout, on 4 for plain talk.
+    let event: u64 = name_hash(if horn { "minecraft:instrument_play" } else if loud { "minecraft:explode" } else { "minecraft:entity_action" })
+    let reach: f32 = if horn { 64.0f32 } else if loud { 40.0f32 } else { 12.0f32 }
+    let _: marrow.ActReply = marrow.WorldWrite.act(talker.id, marrow.Act.noise(marrow.Noise {
+        at: [talker.pos.x, talker.pos.y, talker.pos.z], reach, event,
+        flags: if loud { marrow.NOISE_LURE | marrow.NOISE_SCARE } else { marrow.NOISE_LURE },
+    }))
+}
+
 /// Handles one message from `sender`.
-pub fn Relay.receive(mut relay: Relay, sender: u32, msg: [u8]) needs { marrow.Net } {
+pub fn Relay.receive(mut relay: Relay, sender: u32, msg: [u8]) needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
     if msg.len() == 0u64 || sender == 0u32 { return }
     let down: u64 = marrow.channel_hash(CHANNEL_DOWN)
     if msg[0u64] == MSG_HELLO {
         // Answered whatever version it names: the client compares and tells its player.
         let hi: [u8; 6] = [0u8; 6]
-        let n: u64 = write_welcome(mut hi, relay.ranges, relay.seats.len() > 1u64)
+        let n: u64 = write_welcome(mut hi, relay.ranges, relay.seats.len() > 1u64, relay.rules.hear || relay.rules.parrots || relay.rules.mimics > 0u8)
         let _: bool = marrow.Net.send_player(sender, down, hi[0u64..n])
         return
     }
     if !is_up_voice(msg) { return }
     let .Some(from) = find_seat(relay.seats.view_of(), sender) else { return }
     let talker: Seat = relay.seats[from]
-    if !talker.ready || talker.allowance < 1.0f32 { return }
+    // The dead fall silent in the middle of a word.
+    if !talker.ready || talker.voice.dead || talker.allowance < 1.0f32 { return }
     talker.allowance -= 1.0f32
+    let now: u64 = marrow.Core.wall_time_ns()
+    let loudness: Loudness = loudness_from_flags(msg[1u64])
+    let last: bool = (msg[1u64] & FLAG_LAST) != 0u8
+    let sound: [u8] = msg[UP_HEADER..]
+    if relay.rules.hear && !talker.voice.ghost && now >= talker.noise_ns {
+        talker.noise_ns = now + NOISE_EVERY_NS
+        relay.disturb(talker, loudness)
+    }
     relay.seats[from] = talker
 
-    let out: [u8; 256] = [0u8; 256]
-    let len: u64 = relay_voice(msg, sender, talker.pos, mut out)
-    let reach: f64 = relay.ranges.of(loudness_from_flags(msg[1u64])).to_f64()
+    if !talker.voice.ghost && (msg[1u64] & FLAG_NO_COPY) == 0u8 {
+        let ended: bool = relay.wild.record(sender, sound, last, now)
+        if ended && relay.rules.parrots { relay.wild.parrot(talker, now) }
+    } else if last {
+        relay.wild.forget(sender)
+    }
+
+    let reach: u8 = relay.reach(talker, loudness)
+    let h: Heard = Heard {
+        speaker: sender, source: sender, loudness, last, seq: get_u16(msg, 2u64), pos: talker.pos, reach, pitch: talker.voice.pitch,
+        look: talker.voice.look,
+    }
+    let near: [u8; 256] = [0u8; 256]
+    let near_len: u64 = write_heard(mut near, h, sound)
+    let air: [u8; 256] = [0u8; 256]
+    h.look = (murmur.LOOK_RADIO | (if talker.voice.storm { murmur.LOOK_STORM } else { 0u32 })).to_u8()
+    h.reach = 0u8
+    let air_len: u64 = write_heard(mut air, h, sound)
+    if talker.voice.radio && talker.voice.storm && relay.wild.chance() < 0.0008f32 {
+        // An antenna in a thunderstorm. It is only for show.
+        let _: marrow.ActReply = marrow.WorldWrite.act(sender, marrow.Act.bolt([talker.pos.x + 2.5f64, talker.pos.y - MOUTH, talker.pos.z + 1.5f64]))
+    }
     for i in 0u64..relay.seats.len() {
         let ear: Seat = relay.seats[i]
-        if i != from && ear.ready && ear.dim == talker.dim && distance_sq(ear.pos, talker.pos) <= reach * reach {
-            let _: bool = marrow.Net.send_player(ear.id, down, out[0u64..len])
+        if i == from || !ear.ready || (talker.voice.ghost && !ear.voice.ghost) { continue }
+        if ear.dim == talker.dim && distance_sq(ear.pos, talker.pos) <= reach.to_f64() * reach.to_f64() {
+            let _: bool = marrow.Net.send_player(ear.id, down, near[0u64..near_len])
+        } else if talker.voice.radio && ear.voice.tuned && ear.voice.channel == talker.voice.channel {
+            let _: bool = marrow.Net.send_player(ear.id, down, air[0u64..air_len])
         }
     }
 }
 
 /// Drains everything the clients sent.
-pub fn Relay.drain(mut relay: Relay) needs { marrow.Net } {
+pub fn Relay.drain(mut relay: Relay) needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
     let up: u64 = marrow.channel_hash(CHANNEL_UP)
     let buf: [u8; 256] = [0u8; 256]
     while marrow.Net.recv(up, mut buf) is .Some((sender, len)) {

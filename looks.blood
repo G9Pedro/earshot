@@ -1,0 +1,161 @@
+/// How each player sounds right now, and what they talk through. The server works this out, so
+/// everyone hears the same.
+namespace earshot
+
+/// What the server lets happen, from `config/earshot.bcfg`.
+@derive(Copy, Eq)
+pub struct Rules {
+    /// Whether monsters come to voices and animals run from shouts.
+    pub hear: bool
+    /// Whether parrots repeat people.
+    pub parrots: bool
+    /// Minutes between monsters that talk with a player's voice, on average; `0` for never.
+    pub mimics: u8
+    /// Whether everyone hears the last words of the dead.
+    pub last_words: bool
+    /// Whether lightning rods work as radios and goat horns as megaphones.
+    pub gadgets: bool
+    /// Whether size, potions, water and pumpkins change a voice.
+    pub looks: bool
+}
+
+/// Everything on, and a talking monster now and then.
+pub fn Rules.new() -> Rules {
+    Rules { hear: true, parrots: true, mimics: 8u8, last_words: true, gadgets: true, looks: true }
+}
+
+priv fn rule(key: str, fallback: bool) -> bool needs { marrow.Save } { get_flag(key, fallback) }
+
+/// Reads the rules a server owner set.
+pub fn Rules.load() -> Rules needs { marrow.Save } {
+    let r: Rules = Rules.new()
+    let every: i32 = parse_whole(marrow.Save.cfg_get("fun.mimics", ""), r.mimics.to_i32())
+    Rules {
+        hear: rule("fun.creatures", r.hear), parrots: rule("fun.parrots", r.parrots),
+        mimics: if every >= 0i32 && every <= 255i32 { every.to_u8() } else { r.mimics },
+        last_words: rule("fun.last_words", r.last_words), gadgets: rule("fun.gadgets", r.gadgets), looks: rule("fun.voices", r.looks),
+    }
+}
+
+/// How one player sounds and what they carry.
+@derive(Copy, Eq)
+pub struct Voice {
+    /// Wire pitch.
+    pub pitch: u8
+    /// `murmur.LOOK_*` flags.
+    pub look: u8
+    /// Whether they talk into a radio.
+    pub radio: bool
+    /// Whether they have a radio at hand to listen with.
+    pub tuned: bool
+    /// Which radios hear each other.
+    pub channel: u64
+    /// Whether they are a spectator.
+    pub ghost: bool
+    /// Whether they are dead.
+    pub dead: bool
+    /// Whether they stand under a thundery sky.
+    pub storm: bool
+}
+
+/// An ordinary voice and empty hands.
+pub fn Voice.new() -> Voice {
+    Voice { pitch: PLAIN_PITCH, look: 0u8, radio: false, tuned: false, channel: 0u64, ghost: false, dead: false, storm: false }
+}
+
+/// The hash Marrow knows a vanilla name by.
+pub fn name_hash(name: str) -> u64 { prim.id_hash_full(name) }
+
+priv const RODS: [str; 8] = [
+    "minecraft:lightning_rod", "minecraft:exposed_lightning_rod", "minecraft:weathered_lightning_rod", "minecraft:oxidized_lightning_rod",
+    "minecraft:waxed_lightning_rod", "minecraft:waxed_exposed_lightning_rod", "minecraft:waxed_weathered_lightning_rod",
+    "minecraft:waxed_oxidized_lightning_rod",
+]
+priv const HEADS: [str; 8] = [
+    "minecraft:carved_pumpkin", "minecraft:skeleton_skull", "minecraft:wither_skeleton_skull", "minecraft:zombie_head",
+    "minecraft:creeper_head", "minecraft:dragon_head", "minecraft:piglin_head", "minecraft:player_head",
+]
+
+/// Whether `item` is a lightning rod, in any state of its copper. It has an antenna's looks.
+pub fn is_radio(item: marrow.StackHandle) -> bool { among(item, RODS) }
+
+priv fn among(item: marrow.StackHandle, names: [str]) -> bool {
+    if marrow.stack_handle_is_empty(item) { return false }
+    for name in names {
+        if item.key.bits == name_hash(name) { return true }
+    }
+    false
+}
+
+/// The radio channel a name on an item stands for, so that `Base` and `base ` are the same one.
+/// An item without a name is on channel 0.
+pub fn channel_of(name: [u8]) -> u64 {
+    let clean: Vec<u8> = Vec.with_capacity<u8>(name.len())
+    for c in name {
+        if c >= 'A' && c <= 'Z' { clean.push(c + 32u8) } else { clean.push(c) }
+    }
+    let from: u64 = 0u64
+    let to: u64 = clean.len()
+    while from < to && clean[from] == ' ' { from += 1u64 }
+    while to > from && clean[to - 1u64] == ' ' { to -= 1u64 }
+    if from == to { 0u64 } else { prim.id_hash_full(clean[from..to]) }
+}
+
+/// Semitones up for a player `width` blocks wide: a mouse squeaks and a giant rumbles.
+pub fn size_shift(width: f32) -> f32 {
+    // Someone asleep is a small box that says nothing about their size.
+    if !(width > 0.0f32) || (width - 0.6f32).abs() < 0.02f32 || (width - 0.2f32).abs() < 0.005f32 { return 0.0f32 }
+    clamp(0.0f32 - 9.0f32 * (width / 0.6f32).log2(), -14.0f32, 14.0f32)
+}
+
+/// Works out how player `id` sounds with their mouth at `mouth`.
+pub fn Voice.of(id: u32, dim: i32, mouth: marrow.Vec3d, rules: Rules) -> Voice needs { marrow.WorldRead } {
+    let v: Voice = Voice.new()
+    if marrow.WorldRead.player_vitals(id) is .Some(vit) {
+        v.ghost = vit.game_mode == marrow.GAME_MODE_SPECTATOR
+        v.dead = (vit.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 || (vit.max_health > 0.0f32 && vit.health <= 0.0f32)
+    }
+    let look: u32 = 0u32
+    if rules.gadgets {
+        let hand: u16 = marrow.WorldRead.player_selected_slot(id.to_u64()).to_u16()
+        for slot in 0u16..10u16 {
+            let at: u16 = if slot == 9u16 { 40u16 } else { slot }
+            let item: marrow.StackHandle = marrow.WorldRead.player_slot_get(id, at)
+            let held: bool = at == hand || at == 40u16
+            if is_radio(item) && (!v.tuned || (held && !v.radio)) {
+                let name: [u8; 64] = [0u8; 64]
+                let n: u64 = marrow.WorldRead.player_item_text(id, at, marrow.ITEM_TEXT_CUSTOM_NAME, 0u32, mut name).to_u64()
+                v.channel = channel_of(name[0u64..std.num.min(n, 64u64)])
+                v.tuned = true
+                v.radio = held
+            }
+            if held && among(item, ["minecraft:goat_horn"]) { look = look | murmur.LOOK_HORN }
+        }
+        if v.radio && marrow.WorldRead.world_info(dim) is .Some(sky) && sky.thunder > 0.5f32 {
+            v.storm = marrow.WorldRead.sees_sky(dim, mouth.x.floor().to_i32(), mouth.y.floor().to_i32() + 1i32, mouth.z.floor().to_i32())
+        }
+    }
+    if rules.looks {
+        let up: f32 = 0.0f32
+        if marrow.WorldRead.entity_get(entity_of(id)) is .Some(body) { up += size_shift((body.bb_max.x - body.bb_min.x).to_f32()) }
+        let effects: [marrow.ActiveEffect; 16] = [marrow.ActiveEffect { effect_hash: 0u64, amplifier: 0u32, duration_ticks: 0i32 }; 16]
+        let n: u32 = marrow.WorldRead.player_effects(id, mut effects)
+        for i in 0u64..n.to_u64() {
+            let h: u64 = effects[i].effect_hash
+            let level: f32 = std.f32.min(3.0f32, effects[i].amplifier.to_f32() + 1.0f32)
+            if h == name_hash("minecraft:levitation") || h == name_hash("minecraft:slow_falling") { up += 7.0f32 }
+            if h == name_hash("minecraft:speed") { up += 1.5f32 * level }
+            if h == name_hash("minecraft:slowness") { up -= 2.0f32 * level }
+        }
+        v.pitch = pitch_to_wire(clamp(up, -14.0f32, 14.0f32))
+        let state: [u32; 1] = [marrow.WorldRead.get_block(dim, mouth.x.floor().to_i32(), mouth.y.floor().to_i32(), mouth.z.floor().to_i32())]
+        let facts: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+        if marrow.WorldRead.block_facts(state, mut facts) == 1u32 && (facts[0u64].flags & marrow.BLOCK_FLUID_WATER) != 0u32 { look = look | murmur.LOOK_WATER }
+        if among(marrow.WorldRead.player_slot_get(id, 39u16), HEADS) { look = look | murmur.LOOK_HOLLOW }
+    }
+    v.look = look.to_u8()
+    v
+}
+
+/// The handle of the entity with network id `id`.
+pub fn entity_of(id: u32) -> ai.EntityId { ai.EntityId { bits: (1u64 << 32u64) | id.to_u64() } }

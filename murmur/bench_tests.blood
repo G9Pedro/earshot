@@ -60,3 +60,16 @@ pub fn bench_voice_muted(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+/// One frame through the heaviest look: shifted, filtered and ringing.
+pub fn bench_look(mut b: std.perf.Bencher) -> u64 {
+    let pcm = talk(1, 120.0)
+    let box = Voicebox.new()
+    let acc: u64 = 0
+    while b.step() {
+        let v = pcm.clone()
+        box.process(mut v, Look { pitch: 1.4, flags: LOOK_GHOST, room: 1.0 })
+        acc += v[5].to_i32().abs().to_u64()
+    }
+    acc
+}

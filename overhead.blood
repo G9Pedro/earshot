@@ -73,6 +73,8 @@ pub fn Client.draw_signs(c: Client) needs { marrow.Core, marrow.Gpu, marrow.Worl
     let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
     for i in 0u64..c.ears.speakers.len() {
         if !c.ears.speakers[i].talking || c.ears.speakers[i].near < 0.005f32 { continue }
+        // A monster with a friend's voice does not give itself away.
+        if c.ears.speakers[i].source != c.ears.speakers[i].id || c.ears.speakers[i].nowhere() { continue }
         // Only for players the game itself shows.
         if marrow.WorldRead.player_pose(c.ears.speakers[i].id) is .None { continue }
         let mouth: marrow.Vec3d = c.ears.speakers[i].pos

@@ -35,6 +35,8 @@ pub struct Client {
     pub ranges: Ranges
     /// Whether anyone else is on the server.
     pub company: bool
+    /// Whether creatures there listen, so that talking alone makes sense.
+    pub creatures: bool
     /// Settings screen state.
     pub panel: Panel
     priv asked_ns: u64
@@ -56,7 +58,7 @@ pub fn State.new() -> State { State { relay: Relay.new(), client: Vec.new<Client
 /// A client with its settings loaded.
 pub fn Client.new() -> Client needs { marrow.Save } {
     let c: Client = Client {
-        settings: Settings.load(), talk: Talk.new(), ears: Ears.new(), link: .Away, ranges: Ranges.new(), company: false,
+        settings: Settings.load(), talk: Talk.new(), ears: Ears.new(), link: .Away, ranges: Ranges.new(), company: false, creatures: false,
         panel: Panel.new(), asked_ns: 0u64, since_ns: 0u64, answered_ns: 0u64,
     }
     c.talk.device = marrow.Save.cfg_get("device", "")
@@ -103,15 +105,16 @@ pub fn Client.frame(mut c: Client) needs { marrow.Audio, marrow.Core, marrow.Inp
         if msg[0u64] == MSG_WELCOME {
             c.answered_ns = now
             match read_welcome(msg) {
-                .Some((ranges, company)) => {
+                .Some((ranges, company, creatures)) => {
                     c.ranges = ranges
                     c.company = company
+                    c.creatures = creatures
                     c.link = .Up
                 }
                 .None => { c.link = .Mismatch }
             }
         } else if c.link == .Up {
-            c.ears.hear(msg, me, c.ranges, c.settings, now)
+            c.ears.hear(msg, me, c.settings, now)
         }
     }
     let quiet_since: u64 = if c.answered_ns != 0u64 { c.answered_ns } else { c.since_ns }
@@ -121,14 +124,17 @@ pub fn Client.frame(mut c: Client) needs { marrow.Audio, marrow.Core, marrow.Inp
     }
 
     // Muted, alone or without a server, the microphone is really off, not just ignored.
-    let may: bool = c.link == .Up && c.company && !c.settings.muted && !c.settings.deafened
+    let may: bool = c.link == .Up && c.heeded() && !c.settings.muted && !c.settings.deafened
     c.talk.hold(may || c.panel.open, now)
     if !may { c.talk.stop() }
     let code: u32 = c.settings.keys[BIND_TALK]
     let key: bool = code != 0u32 && marrow.Input.key_down(code) && (c.talk.sending || !marrow.Ui.gui_screen_open())
     c.talk.pump(c.settings, key, may, c.panel.echo, now)
-    c.ears.tend(me, dim, c.ranges, c.settings, marrow.Core.dt(), now)
+    c.ears.tend(me, dim, c.settings, marrow.Core.dt(), now)
 }
+
+/// Whether anyone or anything could hear the player.
+pub fn Client.heeded(c: Client) -> bool { c.company || c.creatures }
 
 priv fn pressed(code: u32) -> bool needs { marrow.Input } {
     code != 0u32 && marrow.Input.key_just_pressed(code)
@@ -167,15 +173,15 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
 /// Lets everything go before the mod is replaced.
 pub fn on_shutdown() needs { marrow.Core } { marrow.state_drop<State>() }
 
-/// Refreshes where the players are.
-pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead } {
+/// Refreshes where the players are and goes on with what is being repeated.
+pub fn on_server_tick() needs { marrow.Core, marrow.Net, marrow.WorldRead } {
     let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
     lease.value.relay.tick()
     marrow.state_release<State>(move lease)
 }
 
 /// Relays voice the moment it arrives.
-pub fn on_net_c2s() needs { marrow.Core, marrow.Net } {
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
     let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
     lease.value.relay.drain()
     marrow.state_release<State>(move lease)
