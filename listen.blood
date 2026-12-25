@@ -274,7 +274,7 @@ pub fn Ears.hear(mut ears: Ears, msg: [u8], me: marrow.Vec3d, s: Settings, now: 
 
 /// Turns what the server says about a voice into a look, less what the player does not want.
 priv fn seen_as(h: Heard, s: Settings) -> murmur.Look {
-    let always: u32 = murmur.LOOK_RADIO | murmur.LOOK_STORM | murmur.LOOK_GHOST | murmur.LOOK_HORN
+    let always: u32 = murmur.LOOK_RADIO | murmur.LOOK_STORM | murmur.LOOK_GHOST | murmur.LOOK_HORN | murmur.LOOK_HUM
     let flags: u32 = h.look.to_u32()
     murmur.Look {
         // A parrot is a parrot, whatever the setting.
@@ -285,11 +285,11 @@ priv fn seen_as(h: Heard, s: Settings) -> murmur.Look {
 }
 
 /// Whether a voice has no place in the world: it is on the radio, or on its way out.
-pub fn Speaker.nowhere(sp: Speaker) -> bool { (sp.look.flags & (murmur.LOOK_RADIO | murmur.LOOK_GHOST)) != 0u32 }
+pub fn Speaker.nowhere(sp: Speaker) -> bool { sp.reach <= 0.0f32 }
 
 /// How loud they are for someone at `me`, 0 to 1.
 priv fn Speaker.gain_at(sp: Speaker, me: marrow.Vec3d) -> f32 {
-    if sp.nowhere() || sp.reach <= 0.0f32 { 0.6f32 } else { carry(distance_sq(sp.pos, me).sqrt().to_f32(), sp.reach) }
+    if sp.nowhere() { 0.6f32 } else { carry(distance_sq(sp.pos, me).sqrt().to_f32(), sp.reach) }
 }
 
 /// Runs the frame in `ears.pcm` through speaker `at`'s look and the room around.

@@ -352,10 +352,10 @@ priv fn Client.draw_fun(mut c: Client, th: kit_vanilla.VanillaTheme, x: f32, y: 
     c.settings.yell = kit_vanilla.mc_toggle_sdk(th, "earshot.yell", "Yelling carries like a shout", c.settings.yell, marrow.rect(x, y, w, ROW_H))
     c.settings.silly = kit_vanilla.mc_toggle_sdk(th, "earshot.silly", "Potions, size and water change voices", c.settings.silly, marrow.rect(x, y + ROW, w, ROW_H))
     c.settings.echo = kit_vanilla.mc_toggle_sdk(th, "earshot.caves", "Caves echo", c.settings.echo, marrow.rect(x, y + ROW * 2.0f32, w, ROW_H))
-    c.settings.copy = kit_vanilla.mc_toggle_sdk(th, "earshot.copy", "Creatures may repeat me", c.settings.copy, marrow.rect(x, y + ROW * 3.0f32, w, ROW_H))
-    let tips: [str; 4] = [
+    c.settings.copy = kit_vanilla.mc_toggle_sdk(th, "earshot.copy", "Creatures and shards may repeat me", c.settings.copy, marrow.rect(x, y + ROW * 3.0f32, w, ROW_H))
+    let tips: [str; 5] = [
         "Hold a lightning rod to use it as a radio.", "Rename it to pick a channel.", "A goat horn makes a fine megaphone.",
-        "Monsters hear you. Whisper near them.",
+        "Talk to an echo shard, then sneak with it.", "Monsters hear you. Whisper near them.",
     ]
     for i in 0u64..tips.len() { kit_vanilla.mc_label_sdk(th, "earshot.tip.${i}", tips[i], x, y + ROW * 4.0f32 + 4.0f32 + i.to_f32() * 11.0f32) }
 }

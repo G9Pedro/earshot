@@ -1,5 +1,5 @@
 /// What can happen to a voice after decoding: a small or big speaker, a radio, a horn, water, a
-/// pumpkin on the head, the way back from the dead, and the room it all rings in.
+/// pumpkin on the head, a shut mouth, the way back from the dead, and the room it all rings in.
 namespace murmur
 
 /// Through a walkie-talkie: narrow, driven and a little noisy.
@@ -14,6 +14,8 @@ pub const LOOK_HOLLOW: u32 = 8u32
 pub const LOOK_GHOST: u32 = 16u32
 /// Thunder on the radio: crackle.
 pub const LOOK_STORM: u32 = 32u32
+/// With the mouth shut: the melody stays, the words do not.
+pub const LOOK_HUM: u32 = 64u32
 
 // ---------------------------------------------------------------------------
 // Pitch
@@ -316,6 +318,9 @@ priv fn Voicebox.build(mut v: Voicebox, flags: u32) {
     } else if (flags & LOOK_GHOST) != 0u32 {
         want = [biquad(.High, 260.0f32, 0.7f32, 0.0f32), biquad(.Low, 2600.0f32, 0.7f32, 0.0f32), want[2u64]]
         v.used = 2u64
+    } else if (flags & LOOK_HUM) != 0u32 {
+        want = [biquad(.Low, 340.0f32, 0.7f32, 0.0f32), biquad(.Low, 420.0f32, 0.9f32, 0.0f32), biquad(.Bell, 260.0f32, 1.0f32, 11.0f32)]
+        v.used = 3u64
     }
     v.chain = want
 }
