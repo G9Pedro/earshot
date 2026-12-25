@@ -52,6 +52,8 @@ pub struct Settings {
     pub echo: bool
     /// Whether parrots and monsters may repeat the player.
     pub copy: bool
+    /// Whether mods on the server may have the sound of the player's voice.
+    pub listen: bool
     /// Whether the microphone is muted.
     pub muted: bool
     /// Whether everyone else is silenced.
@@ -64,7 +66,7 @@ pub struct Settings {
 pub fn Settings.new() -> Settings {
     Settings {
         trigger: .Hold, gate_db: -45.0f32, gain_db: 0.0f32, auto_gain: true, denoise: true, volume: 1.0f32,
-        walls: true, names: true, yell: true, silly: true, echo: true, copy: true, muted: false, deafened: false,
+        walls: true, names: true, yell: true, silly: true, echo: true, copy: true, listen: false, muted: false, deafened: false,
         keys: [marrow.KEY_V, marrow.KEY_M, marrow.KEY_N, marrow.KEY_B, marrow.KEY_J],
     }
 }
@@ -120,6 +122,7 @@ pub fn Settings.load() -> Settings needs { marrow.Save } {
     s.silly = get_flag("silly", s.silly)
     s.echo = get_flag("echo", s.echo)
     s.copy = get_flag("copy", s.copy)
+    s.listen = get_flag("listen", s.listen)
     s.muted = get_flag("muted", s.muted)
     s.deafened = get_flag("deafened", s.deafened)
     for i in 0u64..KEY_COUNT {
@@ -143,6 +146,7 @@ pub fn Settings.store(s: Settings, before: Settings) needs { marrow.Save } {
     if s.silly != before.silly { put_flag("silly", s.silly) }
     if s.echo != before.echo { put_flag("echo", s.echo) }
     if s.copy != before.copy { put_flag("copy", s.copy) }
+    if s.listen != before.listen { put_flag("listen", s.listen) }
     if s.muted != before.muted { put_flag("muted", s.muted) }
     if s.deafened != before.deafened { put_flag("deafened", s.deafened) }
     for i in 0u64..KEY_COUNT {

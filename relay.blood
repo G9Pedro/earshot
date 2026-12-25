@@ -14,6 +14,7 @@ priv const BURST: f32 = 48.0f32
 priv const NOISE_EVERY_NS: u64 = 500_000_000u64
 // Ticks between two looks at what a player holds and wears.
 priv const LOOK_EVERY: u64 = 4u64
+priv const QUIET_NS: u64 = 1_000_000_000u64
 
 /// One player as of the latest server tick.
 @derive(Copy)
@@ -32,6 +33,10 @@ pub struct Seat {
     priv allowance: f32
     priv ready: bool
     priv sneaks: bool
+    // Whether a spell on them has changed.
+    priv stale: bool
+    priv talks: bool
+    priv spoke_ns: u64
 }
 
 /// Everything the server keeps: where the players are and how fast each may talk.
@@ -44,6 +49,10 @@ pub struct Relay {
     pub wild: Wild
     /// What is being said into echo shards.
     pub shards: Shards
+    /// What other mods do to people's voices.
+    pub charms: Vec<Charm>
+    /// What other mods have not been told yet.
+    pub events: Vec<VoiceEvent>
     /// Players on the server.
     pub seats: Vec<Seat>
     priv last_ns: u64
@@ -53,8 +62,8 @@ pub struct Relay {
 /// An empty relay with default ranges.
 pub fn Relay.new() -> Relay {
     Relay {
-        ranges: Ranges.new(), rules: Rules.new(), wild: Wild.new(), shards: Shards.new(), seats: Vec.with_capacity<Seat>(16u64),
-        last_ns: 0u64, ticks: 0u64,
+        ranges: Ranges.new(), rules: Rules.new(), wild: Wild.new(), shards: Shards.new(), charms: Vec.new<Charm>(),
+        events: Vec.new<VoiceEvent>(), seats: Vec.with_capacity<Seat>(16u64), last_ns: 0u64, ticks: 0u64,
     }
 }
 
@@ -118,6 +127,7 @@ pub fn Relay.tick(mut relay: Relay) needs { marrow.Core, marrow.Net, marrow.Save
                 relay.seats.push(Seat {
                     id: ids[k], dim: 0i32, pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
                     yaw: 0.0f32, voice: Voice.new(), noise_ns: 0u64, allowance: BURST, ready: false, sneaks: true,
+                    stale: false, talks: false, spoke_ns: 0u64,
                 })
                 relay.seats.len() - 1u64
             }
@@ -129,8 +139,17 @@ pub fn Relay.tick(mut relay: Relay) needs { marrow.Core, marrow.Net, marrow.Save
                 seat.pos = marrow.Vec3d { x: feet.x, y: feet.y + MOUTH, z: feet.z }
                 seat.yaw = yaw
                 seat.dim = marrow.WorldRead.player_dim(seat.id)
-                if !seat.ready || (relay.ticks + k) % LOOK_EVERY == 0u64 { seat.voice = Voice.of(seat.id, seat.dim, seat.pos, relay.rules) }
+                if !seat.ready || seat.stale || (relay.ticks + k) % LOOK_EVERY == 0u64 {
+                    seat.voice = Voice.of(seat.id, seat.dim, seat.pos, relay.rules)
+                    relay.bewitch(mut seat.voice, seat.id, now)
+                    seat.stale = false
+                }
                 seat.ready = true
+                // Someone who left the server's reach in mid-word never says so.
+                if seat.talks && now > seat.spoke_ns + QUIET_NS {
+                    seat.talks = false
+                    relay.events.push(VoiceEvent { player: seat.id, moment: .Ended, loudness: 1u8 })
+                }
                 if seat.voice.shard == 0u64 {
                     // Whoever takes one in hand while sneaking has to sneak again.
                     seat.sneaks = true
@@ -156,7 +175,7 @@ priv fn is_sneaking(player: u32) -> bool needs { marrow.WorldRead } {
 
 /// Lets the shard that `from` holds speak. To everything with ears it is as good as talking.
 priv fn Relay.recall(mut relay: Relay, from: Seat, now: u64) needs { marrow.Save, marrow.WorldWrite } {
-    if from.voice.dead || from.voice.ghost || relay.shards.busy(from.id, now) { return }
+    if from.voice.dead || from.voice.ghost || from.voice.mute || relay.shards.busy(from.id, now) { return }
     for r in relay.wild.replays {
         if r.follow == entity_of(from.id) { return }
     }
@@ -169,7 +188,7 @@ priv fn Relay.recall(mut relay: Relay, from: Seat, now: u64) needs { marrow.Save
     let r: Replay = Replay.new(from.id, relay.wild.mouth(), from.dim, from.pos, move sound, now)
     r.follow = entity_of(from.id)
     r.reach = relay.ranges.normal
-    relay.wild.say(move r)
+    let _: bool = relay.wild.say(move r)
 }
 
 /// Shows `text` above the hotbar of `player`.
@@ -189,7 +208,8 @@ pub fn distance_sq(a: marrow.Vec3d, b: marrow.Vec3d) -> f64 {
 priv fn Relay.reach(relay: Relay, talker: Seat, l: Loudness) -> u8 {
     let blocks: f32 = relay.ranges.of(l)
     if (talker.voice.look.to_u32() & murmur.LOOK_HORN) != 0u32 { blocks *= 3.0f32 }
-    std.f32.min(255.0f32, blocks).to_u8()
+    // Never `0`, which would be everywhere.
+    clamp(blocks * talker.voice.carry, 1.0f32, 255.0f32).to_u8()
 }
 
 /// Lets the creatures around hear `talker`. A whisper is safe.
@@ -227,21 +247,34 @@ pub fn Relay.receive(mut relay: Relay, sender: u32, msg: [u8]) needs { marrow.Co
     let loudness: Loudness = loudness_from_flags(msg[1u64])
     let last: bool = (msg[1u64] & FLAG_LAST) != 0u8
     let sound: [u8] = msg[UP_HEADER..]
-    if relay.rules.hear && !talker.voice.ghost && now >= talker.noise_ns {
+    if relay.rules.hear && !talker.voice.ghost && !talker.voice.mute && now >= talker.noise_ns {
         talker.noise_ns = now + NOISE_EVERY_NS
         relay.disturb(talker, loudness)
     }
+    let news: VoiceEvent = VoiceEvent { player: sender, moment: .Began, loudness: loudness.to_bits() }
+    if !talker.voice.ghost && !talker.talks { relay.events.push(news) }
+    talker.talks = !talker.voice.ghost && !last
+    talker.spoke_ns = now
     relay.seats[from] = talker
 
     if !talker.voice.ghost && (msg[1u64] & FLAG_NO_COPY) == 0u8 {
+        relay.wild.open(sender, (msg[1u64] & FLAG_OPEN) != 0u8, now)
         let ended: bool = relay.wild.record(sender, sound, last, now)
-        if ended && relay.rules.parrots { relay.wild.answer(talker, now) }
+        if ended {
+            news.moment = .Said
+            relay.events.push(news)
+        }
+        if ended && relay.rules.parrots && !talker.voice.mute { relay.wild.answer(talker, now) }
         if talker.voice.shard != 0u64 && relay.shards.hear(sender, talker.voice.shard, sound, last, now) {
             tell(sender, "The shard keeps your voice. Sneak to hear it.")
         }
     } else if last {
         if talker.voice.shard != 0u64 { tell(sender, "Your settings do not let anything repeat you.") }
         relay.wild.forget(sender)
+    }
+    if last && !talker.voice.ghost {
+        news.moment = .Ended
+        relay.events.push(news)
     }
 
     let reach: u8 = relay.reach(talker, loudness)
@@ -251,9 +284,11 @@ pub fn Relay.receive(mut relay: Relay, sender: u32, msg: [u8]) needs { marrow.Co
     }
     let near: [u8; 256] = [0u8; 256]
     let near_len: u64 = write_heard(mut near, h, sound)
+    let far: [u8; 256] = [0u8; 256]
+    h.reach = 0u8
+    let far_len: u64 = write_heard(mut far, h, sound)
     let air: [u8; 256] = [0u8; 256]
     h.look = (murmur.LOOK_RADIO | (if talker.voice.storm { murmur.LOOK_STORM } else { 0u32 })).to_u8()
-    h.reach = 0u8
     let air_len: u64 = write_heard(mut air, h, sound)
     if talker.voice.radio && talker.voice.storm && relay.wild.chance() < 0.0008f32 {
         // An antenna in a thunderstorm. It is only for show.
@@ -262,9 +297,11 @@ pub fn Relay.receive(mut relay: Relay, sender: u32, msg: [u8]) needs { marrow.Co
     for i in 0u64..relay.seats.len() {
         let ear: Seat = relay.seats[i]
         if i == from || !ear.ready || (talker.voice.ghost && !ear.voice.ghost) { continue }
-        if ear.dim == talker.dim && distance_sq(ear.pos, talker.pos) <= reach.to_f64() * reach.to_f64() {
+        if !talker.voice.mute && ear.dim == talker.dim && distance_sq(ear.pos, talker.pos) <= reach.to_f64() * reach.to_f64() {
             let _: bool = marrow.Net.send_player(ear.id, down, near[0u64..near_len])
-        } else if talker.voice.radio && ear.voice.tuned && ear.voice.channel == talker.voice.channel {
+        } else if talker.voice.line != 0u64 && ear.voice.line == talker.voice.line {
+            let _: bool = marrow.Net.send_player(ear.id, down, far[0u64..far_len])
+        } else if !talker.voice.mute && talker.voice.radio && ear.voice.tuned && ear.voice.channel == talker.voice.channel {
             let _: bool = marrow.Net.send_player(ear.id, down, air[0u64..air_len])
         }
     }

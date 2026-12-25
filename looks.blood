@@ -52,6 +52,12 @@ pub struct Voice {
     pub channel: u64
     /// Which echo shard they hold, `0` for none.
     pub shard: u64
+    /// Times as far as others.
+    pub carry: f32
+    /// Whether nobody around hears them.
+    pub mute: bool
+    /// Whoever is on the same line hears them anywhere, `0` for none.
+    pub line: u64
     /// Whether they are a spectator.
     pub ghost: bool
     /// Whether they are dead.
@@ -63,7 +69,8 @@ pub struct Voice {
 /// An ordinary voice and empty hands.
 pub fn Voice.new() -> Voice {
     Voice {
-        pitch: PLAIN_PITCH, look: 0u8, radio: false, tuned: false, channel: 0u64, shard: 0u64, ghost: false, dead: false, storm: false,
+        pitch: PLAIN_PITCH, look: 0u8, radio: false, tuned: false, channel: 0u64, shard: 0u64, carry: 1.0f32, mute: false, line: 0u64,
+        ghost: false, dead: false, storm: false,
     }
 }
 

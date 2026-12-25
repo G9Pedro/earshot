@@ -48,6 +48,12 @@ Echo shards are different, since you talk into them on purpose: what they keep i
 
 Turn off **Creatures and shards may repeat me** in the settings and the server keeps nothing more of yours, not even in shards. A shard that already has your voice keeps it until someone talks over it.
 
+Mods on the server never get the sound of your voice unless you turn on **Mods may listen to me**. It is off at first.
+
+## Make something with it
+
+Other mods can speak, change voices and listen through Earshot. See [Earshot for mod makers](docs/mods.md).
+
 ## Install
 
 Earshot needs [Marrow 0.3.7](https://github.com/MarrowMC/marrow/releases) or newer.
@@ -108,6 +114,7 @@ fun.voices = "on"
 | `looks.blood` | How each player sounds right now, and what they talk through |
 | `wild.blood` | Parrots and villagers, monsters with borrowed voices, and last words |
 | `shards.blood` | What echo shards keep |
+| `api.blood`, `mods.blood` | What other mods can ask for: their half and ours |
 | `listen.blood` | Playback: one stream for each speaker, delay, gaps, distance and walls |
 | `panel.blood`, `overhead.blood` | HUD, settings screen and the sign over people's heads |
 | `murmur/` | The codec and the voice effects, a package of its own |

@@ -354,7 +354,7 @@ test "a flood from one client is cut to the pace of speech" {
     provide { marrow.SimHost(s) } {
         on_server_tick()
         let msg: [u8; 60] = [7u8; 60]
-        write_up_header(mut msg, .Normal, false, true, 0u16)
+        write_up_header(mut msg, .Normal, false, true, false, 0u16)
         for _ in 0u32..1000u32 { marrow.sim_push_packet(s, marrow.channel_hash(CHANNEL_UP), ALICE, msg) }
         on_net_c2s()
         assert outbox(s).len() == 48u64
@@ -446,7 +446,7 @@ test "tightening shortens a tone without a click" {
 
 test "messages survive the trip and broken ones are refused" {
     let up: [u8; 10] = [9u8; 10]
-    write_up_header(mut up, .Whisper, true, false, 65535u16)
+    write_up_header(mut up, .Whisper, true, false, false, 65535u16)
     assert is_up_voice(up) && (up[1u64] & FLAG_NO_COPY) != 0u8
     let down: [u8; 64] = [0u8; 64]
     let far: marrow.Vec3d = marrow.Vec3d { x: -29999999.25f64, y: -63.5f64, z: 29999999.75f64 }
@@ -714,7 +714,6 @@ test "a creature says it from where it stands, under the name it borrowed" {
         again.polite = true
         again.pitch = pitch_to_wire(6.0f32)
         r.wild.say(move again)
-        true
     })
     assert said == .Some(true)
     t.run(6u32)
@@ -942,4 +941,311 @@ test "a villager hums back what it heard" {
     }
     t.run(130u32)
     assert latest(t, |sp: Speaker| sp.id == ALICE && sp.source != ALICE && sp.look.flags == murmur.LOOK_HUM && sp.look.pitch < 1.0f32 && sp.pos.x == 4.0f64) == .Some(true)
+}
+
+// Other mods: `api.blood` as a mod would call it, against the real service.
+priv const MOD_A: u32 = 5u32
+priv const MOD_B: u32 = 6u32
+
+/// Another mod on the server. Calls it makes wait for `answer`.
+priv fn modder() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    // Enough of an answer for the client to go on to its next request.
+    for op in 1u16..9u16 { marrow.sim_register_service_reply(s, marrow.service_hash(EARSHOT_SERVICE), op, [1u8, 0u8, 0u8, 0u8]) }
+    s
+}
+
+/// Hands what the mod asked to Earshot as mod `by`, and returns the answer to the last of it.
+priv fn answer(t: Town, mods: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, by: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for (hash, op, req) in calls_of(mods) {
+        provide { marrow.SimHost(t.server) } { out = on_service_call(by, 0u64, hash, op, req.view_of()) }
+    }
+    out
+}
+
+priv fn calls_of(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<(u64, u16, Vec<u8>)> {
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<(u64, u16, Vec<u8>)>>(s, |mut st: marrow.SimState| -> Vec<(u64, u16, Vec<u8>)> {
+        let out: Vec<(u64, u16, Vec<u8>)> = Vec.new<(u64, u16, Vec<u8>)>()
+        for c in st.service_bus.calls { out.push((c.hash, c.op, c.req.clone())) }
+        st.service_bus.calls.clear()
+        out
+    })
+}
+
+priv fn number(answer: Vec<u8>) -> u32 { if answer.len() == 4u64 { earshot_pull(answer.view_of(), 0u64, 4u32).to_u32() } else { 99_999u32 } }
+
+priv fn tone(samples: u64) -> Vec<i16> {
+    let v: Vec<i16> = Vec.with_capacity<i16>(samples)
+    for i in 0u64..samples { v.push(((i.to_f64() * std.f64.TAU * 300.0f64 / 48000.0f64).sin() * 9000.0f64).to_i16()) }
+    v
+}
+
+/// The quietest hundredth of a second between the first and the last sound, and how many there are.
+priv fn weakest(pcm: [i16]) -> (f32, u32) {
+    let from: u64 = 0u64
+    while from + 480u64 < pcm.len() && loudness_of(pcm[from..from + 480u64]) < 3000.0f32 { from += 480u64 }
+    let to: u64 = pcm.len()
+    while to > from + 480u64 && loudness_of(pcm[to - 480u64..to]) < 3000.0f32 { to -= 480u64 }
+    let least: f32 = 1.0e9f32
+    let n: u32 = 0u32
+    while from + 480u64 <= to {
+        least = std.f32.min(least, loudness_of(pcm[from..from + 480u64]))
+        from += 480u64
+        n += 1u32
+    }
+    (least, n)
+}
+
+test "a mod gives a creature a voice, handed over in pieces that do not show" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    let mods: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = modder()
+    defer marrow.sim_close(move mods)
+    provide { marrow.SimHost(mods) } {
+        let beast: ai.EntityId = marrow.sim_add_entity(t.server, "minecraft:cow", 0i32, at(-5.0f64), 0.45f32, 1.4f32, 10.0f32)
+        t.run(70u32)
+        let pcm: Vec<i16> = tone(48_000u64)
+        let spot: VoiceSpot = VoiceSpot.of(beast.bits)
+        let _: u32 = Earshot.say(1u32, spot, VoiceTone.plain(), pcm[..20_000u64])
+        assert number(answer(t, mods, MOD_A)) == 416u32
+        t.run(10u32)
+        let _: u32 = Earshot.say(1u32, spot, VoiceTone.plain(), pcm[20_000u64..])
+        let left: u32 = number(answer(t, mods, MOD_A))
+        assert left > 583u32 && left < 1000u32
+        t.run(30u32)
+        assert latest(t, |sp: Speaker| sp.talking && sp.name == "" && sp.pos.x == -5.0f64) == .Some(true)
+        t.run(80u32)
+        assert latest(t, |sp: Speaker| sp.talking) == .Some(false)
+        assert peek<u64>(t.bob, |c: Client| c.ears.speakers.len()) == 1u64
+        // All of it, without a hole where the pieces meet. A second takes a tenth less, because the
+        // listener catches up with what the server sends ahead.
+        let (least, n): (f32, u32) = weakest(t.heard.view_of())
+        assert least > 3000.0f32 && n >= 89u32 && n <= 100u32
+        assert inside<u64>(t.server, |mut r: Relay| r.wild.replays.len()) == .Some(0u64)
+    }
+}
+
+test "mods cannot say too much, cut each other off or send nonsense" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    let mods: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = modder()
+    defer marrow.sim_close(move mods)
+    provide { marrow.SimHost(mods) } {
+        t.run(70u32)
+        let pcm: Vec<i16> = tone(48_000u64 * 16u64)
+        let here: VoiceSpot = VoiceSpot.at(0i32, at(1.0f64))
+        let _: u32 = Earshot.say(1u32, here, VoiceTone.plain(), pcm.view_of())
+        assert number(answer(t, mods, MOD_A)) == 16_000u32
+        let _: u32 = Earshot.say(1u32, here, VoiceTone.plain(), pcm.view_of())
+        assert number(answer(t, mods, MOD_A)) == 0u32
+        // The same number from another mod is another voice.
+        let _: u32 = Earshot.say(1u32, here, VoiceTone.plain(), pcm[..4800u64])
+        assert number(answer(t, mods, MOD_B)) == 100u32
+        Earshot.hush(1u32)
+        let _: Vec<u8> = answer(t, mods, MOD_B)
+        t.run(20u32)
+        assert inside<u64>(t.server, |mut r: Relay| r.wild.replays.len()) == .Some(1u64)
+        for v in 2u32..9u32 {
+            let _: u32 = Earshot.say(v, here, VoiceTone.plain(), pcm[..4800u64])
+            assert number(answer(t, mods, MOD_A)) == 100u32
+        }
+        let _: u32 = Earshot.say(9u32, here, VoiceTone.plain(), pcm[..4800u64])
+        assert number(answer(t, mods, MOD_A)) == 0u32
+        let junk: [u8; 200] = [0xFFu8; 200]
+        provide { marrow.SimHost(t.server) } {
+            for op in 0u16..12u16 {
+                for n in [0u64, 3u64, 4u64, 25u64, 52u64, 53u64, 54u64, 200u64] {
+                    let _: Vec<u8> = on_service_call(MOD_B, 0u64, marrow.service_hash(EARSHOT_SERVICE), op, junk[..n])
+                }
+            }
+            assert on_service_call(MOD_B, 0u64, 7u64, ASK_HERE, junk).len() == 0u64
+        }
+        t.run(20u32)
+    }
+}
+
+test "a voice in one head stays there" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    let mods: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = modder()
+    defer marrow.sim_close(move mods)
+    provide { marrow.SimHost(mods) } {
+        t.run(70u32)
+        let pcm: Vec<i16> = tone(9600u64)
+        let _: u32 = Earshot.say(1u32, VoiceSpot.mind(ALICE), VoiceTone.plain(), pcm.view_of())
+        assert number(answer(t, mods, MOD_A)) == 200u32
+        t.run(10u32)
+        assert peek<u64>(t.alice, |c: Client| c.ears.speakers.len()) == 1u64
+        assert latest(t, |sp: Speaker| true) is .None
+    }
+}
+
+test "spells of several mods add up, and end by themselves" {
+    let t: Town = Town.new(50.0f64)
+    defer Town.close(move t)
+    let mods: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = modder()
+    defer marrow.sim_close(move mods)
+    provide { marrow.SimHost(mods) } {
+        t.run(70u32)
+        plain(t.alice)
+        t.talk(60u32)
+        // Too far for an ordinary voice.
+        assert latest(t, |sp: Speaker| true) is .None
+        let far: VoiceSpell = VoiceSpell.none()
+        far.carry = 2.0f32
+        far.semitones = -3.0f32
+        let odd: VoiceSpell = VoiceSpell.none()
+        odd.semitones = -9.0f32
+        odd.look = VOICE_HOLLOW
+        let _: bool = Earshot.enchant(ALICE, far, 5.0f32)
+        assert number(answer(t, mods, MOD_A)) == 1u32
+        let _: bool = Earshot.enchant(ALICE, odd, 1.0f32)
+        assert number(answer(t, mods, MOD_B)) == 1u32
+        let _: bool = Earshot.enchant(77u32, odd, 1.0f32)
+        assert number(answer(t, mods, MOD_B)) == 0u32
+        t.speaking = true
+        marrow.sim_set_key(t.alice, marrow.KEY_V, true)
+        t.run(30u32)
+        assert latest(t, |sp: Speaker| sp.talking && (sp.look.pitch - 0.5f32).abs() < 0.01f32 && sp.look.flags == murmur.LOOK_HOLLOW) == .Some(true)
+        // One of them runs out.
+        t.run(60u32)
+        assert latest(t, |sp: Speaker| sp.talking && (sp.look.pitch - 0.841f32).abs() < 0.01f32 && sp.look.flags == 0u32) == .Some(true)
+        let _: bool = Earshot.enchant(ALICE, far, 0.0f32)
+        assert number(answer(t, mods, MOD_A)) == 1u32
+        t.run(90u32)
+        assert latest(t, |sp: Speaker| sp.talking) == .Some(false)
+    }
+}
+
+test "a line joins minds: muted for the room, heard at the other end of the world" {
+    let t: Town = Town.new(5000.0f64)
+    defer Town.close(move t)
+    let mods: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = modder()
+    defer marrow.sim_close(move mods)
+    provide { marrow.SimHost(mods) } {
+        t.run(70u32)
+        plain(t.alice)
+        let spell: VoiceSpell = VoiceSpell.none()
+        spell.mute = true
+        spell.line = marrow.service_hash("coven")
+        let _: bool = Earshot.enchant(ALICE, spell, 60.0f32)
+        let _: Vec<u8> = answer(t, mods, MOD_A)
+        t.talk(60u32)
+        assert latest(t, |sp: Speaker| true) is .None
+        let _: bool = Earshot.enchant(BOB, spell, 60.0f32)
+        let _: Vec<u8> = answer(t, mods, MOD_A)
+        t.speaking = true
+        marrow.sim_set_key(t.alice, marrow.KEY_V, true)
+        t.run(40u32)
+        assert latest(t, |sp: Speaker| sp.id == ALICE && sp.talking && sp.nowhere()) == .Some(true)
+        marrow.sim_set_key(t.alice, marrow.KEY_V, false)
+        t.run(30u32)
+        // Next to her, off the line, nobody hears a thing.
+        let off: VoiceSpell = VoiceSpell.none()
+        let _: bool = Earshot.enchant(BOB, off, 0.0f32)
+        let _: Vec<u8> = answer(t, mods, MOD_A)
+        put(t, BOB, at(2.0f64))
+        // A spell counts from the next server tick.
+        t.run(3u32)
+        marrow.sim_set_key(t.alice, marrow.KEY_V, true)
+        t.run(40u32)
+        assert latest(t, |sp: Speaker| sp.talking) == .Some(false)
+    }
+}
+
+/// The events since last time.
+priv fn news(t: Town) -> Vec<VoiceEvent> {
+    let out: Vec<VoiceEvent> = Vec.new<VoiceEvent>()
+    for (hash, op, req) in calls_of(t.server) {
+        if Earshot.event(hash, op, req.view_of()) is .Some(e) { out.push(e) }
+    }
+    out
+}
+
+test "mods are told who talks, and may repeat it only with leave" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    let mods: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = modder()
+    defer marrow.sim_close(move mods)
+    provide { marrow.SimHost(mods) } {
+        t.run(70u32)
+        plain(t.alice)
+        let spot: VoiceSpot = VoiceSpot.at(0i32, at(4.0f64))
+        let _: bool = Earshot.repeat(ALICE, spot, VoiceTone.plain())
+        assert number(answer(t, mods, MOD_A)) == 0u32
+        t.talk(60u32)
+        let all: Vec<VoiceEvent> = news(t)
+        assert all.len() == 3u64 && all[0u64].moment == .Began && all[1u64].moment == .Said && all[2u64].moment == .Ended
+        assert all[0u64].player == ALICE && all[0u64].loudness == 1u8
+        t.run(60u32)
+        let _: bool = Earshot.repeat(ALICE, spot, VoiceTone.plain())
+        assert number(answer(t, mods, MOD_A)) == 1u32
+        t.run(30u32)
+        assert latest(t, |sp: Speaker| sp.id == ALICE && sp.source != ALICE && sp.talking && sp.pos.x == 4.0f64) == .Some(true)
+
+        // What a mod keeps is what a shard of that name holds.
+        let _: bool = Earshot.keep(ALICE, "Diary")
+        assert number(answer(t, mods, MOD_A)) == 1u32
+        assert provide { marrow.SimHost(t.server) } { shard_voice(channel_of("diary")).len() } > 0u64
+        let _: bool = Earshot.play("diary", spot, VoiceTone.plain())
+        assert number(answer(t, mods, MOD_B)) == 1u32
+        let _: bool = Earshot.play("dairy", spot, VoiceTone.plain())
+        assert number(answer(t, mods, MOD_B)) == 0u32
+        let _: bool = Earshot.keep(ALICE, " ")
+        assert number(answer(t, mods, MOD_B)) == 0u32
+
+        change(t.alice, |mut c: Settings| { c.copy = false })
+        t.talk(60u32)
+        let _: bool = Earshot.repeat(ALICE, spot, VoiceTone.plain())
+        assert number(answer(t, mods, MOD_A)) == 0u32
+        // Someone whose game stops in mid-word has stopped talking too.
+        let _: Vec<VoiceEvent> = news(t)
+        t.speaking = true
+        marrow.sim_set_key(t.alice, marrow.KEY_V, true)
+        t.run(30u32)
+        for _ in 0u32..100u32 {
+            provide { marrow.SimHost(t.server) } { on_server_tick() }
+            marrow.sim_advance_frame(t.server)
+        }
+        let rest: Vec<VoiceEvent> = news(t)
+        assert rest.len() == 2u64 && rest[1u64].moment == .Ended
+    }
+}
+
+test "mods get the sound itself only from players who say so" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    let mods: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = modder()
+    defer marrow.sim_close(move mods)
+    provide { marrow.SimHost(mods) } {
+        t.run(70u32)
+        plain(t.alice)
+        t.talk(60u32)
+        let _: Vec<i16> = Earshot.samples(ALICE)
+        assert answer(t, mods, MOD_A).len() == 0u64
+        change(t.alice, |mut c: Settings| { c.listen = true })
+        // Saying yes in the middle of a sentence does not give away the one before.
+        t.speaking = true
+        marrow.sim_set_key(t.alice, marrow.KEY_V, true)
+        t.run(12u32)
+        let _: Vec<i16> = Earshot.samples(ALICE)
+        assert answer(t, mods, MOD_A).len() == 0u64
+        t.talk(60u32)
+        let _: Vec<i16> = Earshot.samples(ALICE)
+        let raw: Vec<u8> = answer(t, mods, MOD_A)
+        let pcm: Vec<i16> = Vec.new<i16>()
+        for i in 0u64..raw.len() / 2u64 { pcm.push(earshot_signed(raw.view_of(), i * 2u64, 2u32).to_i16()) }
+        // About a second at 16 kHz, and as many waves as she hummed.
+        assert pcm.len() > 14_000u64 && pcm.len() < 24_000u64
+        let mid: [i16] = pcm[4000u64..12_000u64]
+        let rises: u32 = 0u32
+        for i in 1u64..mid.len() { if mid[i - 1u64] < 0i16 && mid[i] >= 0i16 { rises += 1u32 } }
+        assert rises >= 108u32 && rises <= 112u32
+        // Not to be repeated means not to be listened to either.
+        change(t.alice, |mut c: Settings| { c.copy = false })
+        t.talk(60u32)
+        let _: Vec<i16> = Earshot.samples(ALICE)
+        assert answer(t, mods, MOD_A).len() == 0u64
+    }
 }

@@ -353,11 +353,12 @@ priv fn Client.draw_fun(mut c: Client, th: kit_vanilla.VanillaTheme, x: f32, y: 
     c.settings.silly = kit_vanilla.mc_toggle_sdk(th, "earshot.silly", "Potions, size and water change voices", c.settings.silly, marrow.rect(x, y + ROW, w, ROW_H))
     c.settings.echo = kit_vanilla.mc_toggle_sdk(th, "earshot.caves", "Caves echo", c.settings.echo, marrow.rect(x, y + ROW * 2.0f32, w, ROW_H))
     c.settings.copy = kit_vanilla.mc_toggle_sdk(th, "earshot.copy", "Creatures and shards may repeat me", c.settings.copy, marrow.rect(x, y + ROW * 3.0f32, w, ROW_H))
+    c.settings.listen = kit_vanilla.mc_toggle_sdk(th, "earshot.listen", "Mods may listen to me", c.settings.listen && c.settings.copy, marrow.rect(x, y + ROW * 4.0f32, w, ROW_H)) && c.settings.copy
     let tips: [str; 5] = [
         "Hold a lightning rod to use it as a radio.", "Rename it to pick a channel.", "A goat horn makes a fine megaphone.",
         "Talk to an echo shard, then sneak with it.", "Monsters hear you. Whisper near them.",
     ]
-    for i in 0u64..tips.len() { kit_vanilla.mc_label_sdk(th, "earshot.tip.${i}", tips[i], x, y + ROW * 4.0f32 + 4.0f32 + i.to_f32() * 11.0f32) }
+    for i in 0u64..tips.len() { kit_vanilla.mc_label_sdk(th, "earshot.tip.${i}", tips[i], x, y + ROW * 5.0f32 + 2.0f32 + i.to_f32() * 11.0f32) }
 }
 
 priv fn Client.draw_players(mut c: Client, th: kit_vanilla.VanillaTheme, x: f32, y: f32) needs { marrow.Save, marrow.Ui, marrow.WorldRead } {
@@ -373,7 +374,7 @@ priv fn Client.draw_players(mut c: Client, th: kit_vanilla.VanillaTheme, x: f32,
     for i in 0u64..c.ears.speakers.len() {
         let ry: f32 = y + i.to_f32() * ROW - off
         if ry + ROW < y || ry > y + area.h { continue }
-        let name: str = if c.ears.speakers[i].name.len() > 0u64 { c.ears.speakers[i].name } else { "Unknown player" }
+        let name: str = if c.ears.speakers[i].name.len() > 0u64 { c.ears.speakers[i].name } else { "Another voice" }
         let was: f32 = c.ears.speakers[i].volume
         let pct: i32 = (was * 100.0f32).round().to_i32()
         let label: str = if pct == 0i32 { "${name}: muted" } else { "${name}: ${pct}%" }

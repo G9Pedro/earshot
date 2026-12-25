@@ -68,6 +68,7 @@ pub struct Talk {
     pub sending: bool
     priv yell: Yell
     priv copy: bool
+    priv open_ears: bool
     /// Whether the player is yelling right now.
     pub yelling: bool
     /// Loudness in force.
@@ -84,7 +85,7 @@ pub fn Talk.new() -> Talk {
         enc: murmur.Encoder.new(), chain: murmur.MicChain.new(), pcm: Vec.filled<i16>(murmur.FRAME, 0i16), fill: 0u64,
         lead: [[0u8; 88]; 2], lead_len: [0u64; 2], lead_n: 0u64, seq: 0u16, held_ns: 0u64, retry_ns: 0u64,
         device: "", open: false, failed: false, sending: false, loudness: .Normal, level_db: -120.0f32, sent: 0u64,
-        yell: Yell.new(), copy: true, yelling: false,
+        yell: Yell.new(), copy: true, open_ears: false, yelling: false,
     }
 }
 
@@ -133,7 +134,7 @@ priv fn Talk.rest(mut t: Talk) {
 
 priv fn Talk.ship(mut t: Talk, sound: [u8], last: bool) needs { marrow.Net } {
     let msg: [u8; 256] = [0u8; 256]
-    write_up_header(mut msg, if t.yelling { .Shout } else { t.loudness }, last, t.copy, t.seq)
+    write_up_header(mut msg, if t.yelling { .Shout } else { t.loudness }, last, t.copy, t.open_ears, t.seq)
     let n: u64 = UP_HEADER + sound.len()
     put_bytes(mut msg, UP_HEADER, sound)
     let _: bool = marrow.Net.send_server(marrow.channel_hash(CHANNEL_UP), msg[0u64..n])
@@ -170,6 +171,7 @@ pub fn Talk.pump(mut t: Talk, s: Settings, key: bool, may: bool, echo: u32, now:
         // The gate stays open for a moment after a word; that silence says nothing about loudness.
         t.yelling = t.yell.hear(level.rms_db, level.speaking && level.rms_db > s.gate_db - 6.0f32, now) && s.yell
         t.copy = s.copy
+        t.open_ears = s.listen
         if echo != 0u32 { let _: u32 = marrow.Audio.stream_write(echo, t.pcm.view_of()) }
 
         // Every frame is encoded, sent or not: the codec's window needs the frame before.

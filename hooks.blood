@@ -177,14 +177,18 @@ pub fn on_shutdown() needs { marrow.Core } { marrow.state_drop<State>() }
 pub fn on_server_tick() needs { marrow.Core, marrow.Net, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
     let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
     lease.value.relay.tick()
+    let events: Vec<VoiceEvent> = std.mem.replace<Vec<VoiceEvent>>(mut lease.value.relay.events, Vec.new<VoiceEvent>())
     marrow.state_release<State>(move lease)
+    announce(events.view_of())
 }
 
 /// Relays voice the moment it arrives.
 pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
     let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
     lease.value.relay.drain()
+    let events: Vec<VoiceEvent> = std.mem.replace<Vec<VoiceEvent>>(mut lease.value.relay.events, Vec.new<VoiceEvent>())
     marrow.state_release<State>(move lease)
+    announce(events.view_of())
 }
 
 /// Runs the client's half once a frame, menus and hidden HUD included.
