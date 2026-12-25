@@ -5,8 +5,9 @@
 namespace earshot
 
 priv const MOST_SHARDS: u64 = 64u64
-// Ten seconds of frames at the size a client sends them, each after a byte with its length.
-priv const SHARD_BYTES: u64 = 470u64 * (FRAME_BYTES + 1u64)
+// Ten seconds, at the largest size a client sends, each frame after a byte with its length.
+priv const SHARD_MOST: u32 = 470u32
+priv const SHARD_BYTES: u64 = SHARD_MOST.to_u64() * (FRAME_BYTES + 1u64)
 priv const SHARD_LEAST: u32 = 14u32
 priv const SHARD_PAUSE_NS: u64 = 1_000_000_000u64
 // Save key of the list of shards, oldest first.
@@ -49,7 +50,7 @@ pub fn Shards.hear(mut s: Shards, player: u32, shard: u64, sound: [u8], last: bo
     }
     if i == s.takes.len() { s.takes.push(Take { player, shard, sound: Vec.new<u8>(), frames: 0u32, heard_ns: now }) }
     s.takes[i].heard_ns = now
-    if sound.len() <= 255u64 && s.takes[i].sound.len() + sound.len() + 1u64 <= SHARD_BYTES {
+    if s.takes[i].frames < SHARD_MOST && sound.len() <= 255u64 && s.takes[i].sound.len() + sound.len() + 1u64 <= SHARD_BYTES {
         s.takes[i].sound.push(sound.len().to_u8())
         s.takes[i].sound.push_bytes(sound)
         s.takes[i].frames += 1u32

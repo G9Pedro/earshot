@@ -329,6 +329,14 @@ test "nobody around or leaving the world turns the microphone off" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(t.server, |mut st: marrow.SimState| { st.players.truncate(1u64) })
     t.run(200u32)
     assert !peek<bool>(t.alice, |c: Client| c.talk.open || c.company)
+    // An echo shard is always worth talking to.
+    hold(t.server, ALICE, 0u64, "minecraft:echo_shard")
+    let _: ai.EntityId = marrow.sim_add_player(t.alice, marrow.LOCAL_PLAYER_ID, 0i32, at(0.0f64))
+    hold(t.alice, marrow.LOCAL_PLAYER_ID, 0u64, "minecraft:echo_shard")
+    t.run(20u32)
+    plain(t.alice)
+    t.talk(60u32)
+    assert told(t).starts_with("The shard keeps your voice")
 
     marrow.sim_set_player_vitals(t.alice, marrow.LOCAL_PLAYER_ID, .None)
     t.run(2u32)
@@ -886,6 +894,10 @@ test "a world keeps only so many shards and forgets the oldest" {
         for _ in 0u32..3000u32 { let _: bool = shards.hear(ALICE, 7u64, frame, false, 1u64) }
         assert shards.hear(ALICE, 7u64, frame, true, 1u64)
         assert shard_voice(7u64).len() == 470u64 * 89u64
+        // Quiet frames are small, and ten seconds of them are ten seconds too.
+        for _ in 0u32..3000u32 { let _: bool = shards.hear(ALICE, 7u64, [1u8], false, 1u64) }
+        assert shards.hear(ALICE, 7u64, [1u8], true, 1u64)
+        assert shard_voice(7u64).len() == 470u64 * 2u64
         assert shards.takes.len() == 0u64
     }
     marrow.sim_close(move s)
@@ -916,6 +928,21 @@ test "the place where someone died in mid-sentence says it again to whoever come
         t.run(60u32)
         assert inside<u64>(t.server, |mut r: Relay| r.wild.replays.len()) == .Some(0u64)
     }
+    assert inside<u64>(t.server, |mut r: Relay| r.wild.graves.len()) == .Some(1u64)
+    // Whoever turns last words off means these too.
+    let grave: Option<Grave> = inside<Grave>(t.server, |mut r: Relay| {
+        r.rules.last_words = false
+        r.wild.graves[0u64].clone()
+    })
+    t.run(6u32)
+    assert inside<u64>(t.server, |mut r: Relay| r.wild.graves.len()) == .Some(0u64)
+    let .Some(g) = grave else { return }
+    let _: Option<bool> = inside<bool>(t.server, |mut r: Relay| {
+        r.rules.last_words = true
+        r.wild.graves.push(g.clone())
+        true
+    })
+    t.run(6u32)
     assert inside<u64>(t.server, |mut r: Relay| r.wild.graves.len()) == .Some(1u64)
     // Whoever leaves takes their voice along.
     std.sync.Shared.with_mutex<marrow.SimState, ()>(t.server, |mut st: marrow.SimState| { try { let _: marrow.SimPlayer = st.players.remove(0u64)? } catch { std.NotFound { .. } => {} } })
