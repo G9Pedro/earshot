@@ -1,5 +1,5 @@
-/// Voices without a player behind them: parrots that repeat people, monsters that borrow a
-/// friend's voice, and the last words of the dead.
+/// Voices without a player behind them: parrots and villagers that answer people, monsters that
+/// borrow a friend's voice, the last words of the dead, and the places that remember them.
 ///
 /// The server keeps the last few sentences of everyone who allows it, in memory only, and forgets
 /// them when they leave. It never looks inside: a sentence is the same packets the player sent.
@@ -12,13 +12,18 @@ priv const TAPE_FRAMES: u32 = 188u32
 priv const SHORTEST: u32 = 28u32
 priv const KEPT: u64 = 6u64
 priv const LAST_WORDS: u32 = 140u32
-priv const PARROT_FRAMES: u32 = 84u32
-priv const PARROT_EARS: f64 = 12.0f64
+priv const ANSWER_FRAMES: u32 = 84u32
+priv const ANSWER_EARS: f64 = 12.0f64
 priv const MIMIC_NEAR: f64 = 7.0f64
 priv const MIMIC_FAR: f64 = 26.0f64
 // Frames sent ahead of time, so that a server tick may come late.
 priv const AHEAD: u64 = 5u64
 priv const MOST_REPLAYS: u64 = 24u64
+priv const MOST_GRAVES: u64 = 16u64
+// One day of the game.
+priv const GRAVE_NS: u64 = 1200u64 * SECOND
+priv const GRAVE_NEAR: f64 = 6.0f64
+priv const GRAVE_REST: u64 = 60u64 * SECOND
 
 /// A sentence: packets, each after a byte with its length.
 pub struct Clip {
@@ -53,18 +58,29 @@ pub struct Shelf {
     priv frames: u32
     priv spoke_ns: u64
     priv fright_ns: u64
-    priv parrot_ns: u64
+    priv answer_ns: u64
     priv was_dead: bool
+}
+
+/// Where someone died in the middle of a sentence.
+pub struct Grave {
+    /// Whose voice it is.
+    pub voice: u32
+    priv dim: i32
+    priv pos: marrow.Vec3d
+    priv sound: Vec<u8>
+    priv until_ns: u64
+    priv rest_ns: u64
 }
 
 /// A sentence that is being said again.
 pub struct Replay {
     /// Whose voice it is.
     pub voice: u32
-    /// Entity id of what says it, or a made-up one for the dead.
+    /// Tells it from other voices: the entity that says it, or a made-up id.
     pub source: u32
-    /// Whether it follows an entity.
-    pub body: bool
+    /// What it comes out of, `ai.ENTITY_NULL` when it stays in its place.
+    pub follow: ai.EntityId
     /// Whether it waits until the one it repeats has stopped talking.
     pub polite: bool
     priv born_ns: u64
@@ -81,17 +97,41 @@ pub struct Replay {
     priv look: u8
 }
 
+/// `sound` in the voice of `voice` as it was said, at `pos` and right now.
+pub fn Replay.new(voice: u32, source: u32, dim: i32, pos: marrow.Vec3d, move sound: Vec<u8>, now: u64) -> Replay {
+    Replay {
+        voice, source, follow: ai.ENTITY_NULL, polite: false, born_ns: now, except: 0u32, dim, pos, sound: move sound, at: 0u64, sent: 0u32,
+        start_ns: now, reach: 32u8, pitch: PLAIN_PITCH, look: 0u8,
+    }
+}
+
 /// Everything remembered and everything being repeated.
 pub struct Wild {
     /// One for each player who has spoken or can be frightened.
     pub shelves: Vec<Shelf>
     /// What is being repeated now.
     pub replays: Vec<Replay>
+    /// Places that remember someone.
+    pub graves: Vec<Grave>
     priv seed: u64
+    priv mouths: u32
 }
 
 /// Nothing heard yet.
-pub fn Wild.new() -> Wild { Wild { shelves: Vec.new<Shelf>(), replays: Vec.new<Replay>(), seed: 0u64 } }
+pub fn Wild.new() -> Wild {
+    Wild { shelves: Vec.new<Shelf>(), replays: Vec.new<Replay>(), graves: Vec.new<Grave>(), seed: 0u64, mouths: 0u32 }
+}
+
+/// Starts saying something, unless too much is being said already.
+pub fn Wild.say(mut w: Wild, move r: Replay) {
+    if w.replays.len() < MOST_REPLAYS { w.replays.push(move r) }
+}
+
+/// A source id for something that is no entity. Entity ids count up from 1 and stay far below.
+pub fn Wild.mouth(mut w: Wild) -> u32 {
+    w.mouths = (w.mouths + 1u32) & 0xFF_FFFFu32
+    0x4000_0000u32 | w.mouths
+}
 
 /// An even random number from 0 up to 1.
 pub fn Wild.chance(mut w: Wild) -> f32 {
@@ -108,7 +148,7 @@ priv fn Wild.shelf(mut w: Wild, player: u32, now: u64) -> u64 {
     }
     if w.seed == 0u64 { w.seed = now | 1u64 }
     w.shelves.push(Shelf {
-        player, clips: Vec.new<Clip>(), tape: Vec.new<u8>(), frames: 0u32, spoke_ns: 0u64, fright_ns: 0u64, parrot_ns: 0u64,
+        player, clips: Vec.new<Clip>(), tape: Vec.new<u8>(), frames: 0u32, spoke_ns: 0u64, fright_ns: 0u64, answer_ns: 0u64,
         was_dead: false,
     })
     w.shelves.len() - 1u64
@@ -152,35 +192,60 @@ pub fn Wild.forget(mut w: Wild, player: u32) {
     while i < w.replays.len() {
         if w.replays[i].voice == player { w.drop_replay(i) } else { i += 1u64 }
     }
+    i = 0u64
+    while i < w.graves.len() {
+        if w.graves[i].voice == player { w.drop_grave(i) } else { i += 1u64 }
+    }
 }
 
 priv fn Wild.drop_replay(mut w: Wild, i: u64) { try { let _: Replay = w.replays.remove(i)? } catch { std.NotFound { .. } => {} } }
 
-/// Lets a parrot near `from` repeat the end of what they just said.
-pub fn Wild.parrot(mut w: Wild, from: Seat, now: u64) needs { marrow.WorldRead } {
+priv fn Wild.drop_grave(mut w: Wild, i: u64) { try { let _: Grave = w.graves.remove(i)? } catch { std.NotFound { .. } => {} } }
+
+/// How a kind of creature answers people.
+@derive(Copy)
+priv struct Manner {
+    // How far off it listens, in blocks.
+    ears: f64
+    semitones: f32
+    look: u32
+    reach: u8
+}
+
+priv fn manner_of(kind: u64) -> Option<Manner> {
+    if kind == name_hash("minecraft:parrot") { return .Some(Manner { ears: ANSWER_EARS, semitones: 7.5f32, look: 0u32, reach: 24u8 }) }
+    if kind == name_hash("minecraft:villager") || kind == name_hash("minecraft:wandering_trader") {
+        return .Some(Manner { ears: 6.0f64, semitones: -3.5f32, look: murmur.LOOK_HUM, reach: 16u8 })
+    }
+    .None
+}
+
+/// Lets a creature near `from` answer with the end of what they just said.
+pub fn Wild.answer(mut w: Wild, from: Seat, now: u64) needs { marrow.WorldRead } {
     let i: u64 = w.shelf(from.id, now)
-    if now < w.shelves[i].parrot_ns || w.replays.len() >= MOST_REPLAYS || w.chance() > 0.6f32 { return }
+    let last: u64 = w.shelves[i].clips.len()
+    if last == 0u64 || now < w.shelves[i].answer_ns || w.chance() > 0.6f32 { return }
     let found: [ai.EntityId; 128] = [ai.EntityId { bits: 0u64 }; 128]
-    let n: u64 = marrow.WorldRead.entity_query_box(from.dim, around(from.pos, 0.0f64 - PARROT_EARS), around(from.pos, PARROT_EARS), mut found).to_u64()
-    let parrot: u64 = name_hash("minecraft:parrot")
-    let skip: f32 = w.chance()
-    let pick: Option<ai.EntityId> = .None
+    let n: u64 = marrow.WorldRead.entity_query_box(from.dim, around(from.pos, 0.0f64 - ANSWER_EARS), around(from.pos, ANSWER_EARS), mut found).to_u64()
+    let pick: Option<(ai.EntityId, Manner)> = .None
+    let able: f32 = 0.0f32
     for k in 0u64..n {
         let .Some(e) = marrow.WorldRead.entity_get(found[k]) else { continue }
-        if e.type_hash != parrot || (e.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 { continue }
-        pick = .Some(found[k])
-        if skip < 0.5f32 { break }
+        let .Some(manner) = manner_of(e.type_hash) else { continue }
+        if (e.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 || distance_sq(e.pos, from.pos) > manner.ears * manner.ears { continue }
+        able += 1.0f32
+        if w.chance() * able < 1.0f32 { pick = .Some((found[k], manner)) }
     }
-    let .Some(bird) = pick else { return }
-    w.shelves[i].parrot_ns = now + 15u64 * SECOND
-    let last: u64 = w.shelves[i].clips.len()
-    if last == 0u64 { return }
-    let pitch: u8 = pitch_to_wire(6.0f32 + 3.0f32 * w.chance())
-    let start: u64 = now + SECOND + (w.chance() * 2.0e9f32).to_u64()
-    w.replays.push(Replay {
-        voice: from.id, source: id_of(bird), body: true, polite: true, born_ns: now, except: 0u32, dim: from.dim, pos: from.pos,
-        sound: w.shelves[i].clips[last - 1u64].ending(PARROT_FRAMES), at: 0u64, sent: 0u32, start_ns: start, reach: 24u8, pitch, look: 0u8,
-    })
+    let .Some((beast, manner)) = pick else { return }
+    w.shelves[i].answer_ns = now + 15u64 * SECOND
+    let r: Replay = Replay.new(from.id, id_of(beast), from.dim, from.pos, w.shelves[i].clips[last - 1u64].ending(ANSWER_FRAMES), now)
+    r.follow = beast
+    r.polite = true
+    r.start_ns = now + SECOND / 2u64 + (w.chance() * 1.5e9f32).to_u64()
+    r.reach = manner.reach
+    r.pitch = pitch_to_wire(manner.semitones + 3.0f32 * w.chance() - 1.5f32)
+    r.look = manner.look.to_u8()
+    w.say(move r)
 }
 
 priv fn around(p: marrow.Vec3d, d: f64) -> marrow.Vec3d { marrow.Vec3d { x: p.x + d, y: p.y + d, z: p.z + d } }
@@ -239,16 +304,15 @@ priv fn Wild.haunt(mut w: Wild, seats: [Seat], every: u8, now: u64) needs { marr
     }
     let k: u64 = voices[(w.chance() * voices.len().to_f32()).to_u64() % voices.len()]
     let c: u64 = (w.chance() * w.shelves[k].clips.len().to_f32()).to_u64() % w.shelves[k].clips.len()
+    let r: Replay = Replay.new(w.shelves[k].player, id_of(beast), prey.dim, prey.pos, w.shelves[k].clips[c].ending(TAPE_FRAMES), now)
+    r.follow = beast
     // Almost right.
-    let pitch: u8 = pitch_to_wire(0.0f32 - 0.6f32 * w.chance())
-    w.replays.push(Replay {
-        voice: w.shelves[k].player, source: id_of(beast), body: true, polite: false, born_ns: now, except: 0u32, dim: prey.dim, pos: prey.pos,
-        sound: w.shelves[k].clips[c].ending(TAPE_FRAMES), at: 0u64, sent: 0u32, start_ns: now, reach: 32u8, pitch, look: 0u8,
-    })
+    r.pitch = pitch_to_wire(0.0f32 - 0.6f32 * w.chance())
+    w.say(move r)
     w.shelves[i].fright_ns = 0u64
 }
 
-/// Lets everyone else hear the last words of whoever just died.
+/// Lets everyone else hear the last words of whoever just died, and the place remember them.
 priv fn Wild.mourn(mut w: Wild, seats: [Seat], on: bool, now: u64) {
     for s in seats {
         if !s.ready { continue }
@@ -258,12 +322,51 @@ priv fn Wild.mourn(mut w: Wild, seats: [Seat], on: bool, now: u64) {
         if !died { continue }
         let _: bool = w.shelves[i].finish()
         let n: u64 = w.shelves[i].clips.len()
-        if !on || n == 0u64 || now > w.shelves[i].clips[n - 1u64].ended_ns + 6u64 * SECOND || w.replays.len() >= MOST_REPLAYS { continue }
-        w.replays.push(Replay {
-            voice: s.id, source: s.id ^ 0x4000_0000u32, body: false, polite: false, born_ns: now, except: s.id, dim: s.dim, pos: s.pos,
-            sound: w.shelves[i].clips[n - 1u64].ending(LAST_WORDS), at: 0u64, sent: 0u32, start_ns: now + 1_300_000_000u64, reach: 0u8,
-            pitch: pitch_to_wire(-1.0f32), look: murmur.LOOK_GHOST.to_u8(),
+        if !on || n == 0u64 || now > w.shelves[i].clips[n - 1u64].ended_ns + 6u64 * SECOND { continue }
+        let words: Vec<u8> = w.shelves[i].clips[n - 1u64].ending(LAST_WORDS)
+        if w.graves.len() >= MOST_GRAVES { w.drop_grave(0u64) }
+        w.graves.push(Grave {
+            voice: s.id, dim: s.dim, pos: s.pos, sound: words.clone(), until_ns: now + GRAVE_NS, rest_ns: now + GRAVE_REST / 2u64,
         })
+        let r: Replay = ghostly(s.id, w.mouth(), s.dim, s.pos, move words, now)
+        r.except = s.id
+        r.start_ns = now + 1_300_000_000u64
+        w.say(move r)
+    }
+}
+
+/// `sound` as the dead say it, heard by everyone.
+priv fn ghostly(voice: u32, source: u32, dim: i32, pos: marrow.Vec3d, move sound: Vec<u8>, now: u64) -> Replay {
+    let r: Replay = Replay.new(voice, source, dim, pos, move sound, now)
+    r.reach = 0u8
+    r.pitch = pitch_to_wire(-1.0f32)
+    r.look = murmur.LOOK_GHOST.to_u8()
+    r
+}
+
+/// Lets a place where someone died speak to whoever comes by, softly and not too often.
+priv fn Wild.remember(mut w: Wild, seats: [Seat], now: u64) {
+    let i: u64 = 0u64
+    while i < w.graves.len() {
+        if now > w.graves[i].until_ns {
+            w.drop_grave(i)
+            continue
+        }
+        let visited: bool = false
+        for s in seats {
+            let alive: bool = s.ready && !s.voice.dead && !s.voice.ghost
+            if alive && s.dim == w.graves[i].dim && distance_sq(s.pos, w.graves[i].pos) < GRAVE_NEAR * GRAVE_NEAR { visited = true }
+        }
+        if visited {
+            // Someone who stays hears it once. It counts from when they leave.
+            if now >= w.graves[i].rest_ns {
+                let r: Replay = ghostly(w.graves[i].voice, w.mouth(), w.graves[i].dim, w.graves[i].pos, w.graves[i].sound.clone(), now)
+                r.reach = 12u8
+                w.say(move r)
+            }
+            w.graves[i].rest_ns = std.num.max(w.graves[i].rest_ns, now + GRAVE_REST)
+        }
+        i += 1u64
     }
 }
 
@@ -284,6 +387,7 @@ pub fn Wild.tick(mut w: Wild, seats: [Seat], rules: Rules, now: u64) needs { mar
         }
     }
     w.mourn(seats, rules.last_words, now)
+    w.remember(seats, now)
     w.haunt(seats, rules.mimics, now)
     i = 0u64
     while i < w.replays.len() {
@@ -304,8 +408,8 @@ priv fn Wild.go_on(mut w: Wild, i: u64, seats: [Seat], now: u64) -> bool needs {
             }
         }
     }
-    if w.replays[i].body {
-        let .Some(e) = marrow.WorldRead.entity_get(entity_of(w.replays[i].source)) else { return false }
+    if w.replays[i].follow != ai.ENTITY_NULL {
+        let .Some(e) = marrow.WorldRead.entity_get(w.replays[i].follow) else { return false }
         if (e.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 { return false }
         w.replays[i].pos = marrow.Vec3d { x: e.pos.x, y: e.bb_min.y + (e.bb_max.y - e.bb_min.y) * 0.85f64, z: e.pos.z }
         w.replays[i].dim = e.dim

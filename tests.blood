@@ -707,13 +707,13 @@ test "a creature says it from where it stands, under the name it borrowed" {
     let beast: ai.EntityId = std.sync.Shared.with_mutex<marrow.SimState, ai.EntityId>(t.server, |mut st: marrow.SimState| -> ai.EntityId {
         ai.EntityWorld.spawn(mut st.entities, 0u32, 0i32, 9.0f64, 64.0f64, 0.0f64, 0.3f32, 1.8f32, 20.0f32)
     })
-    assert entity_of(id_of(beast)) == beast
     let said: Option<bool> = inside<bool>(t.server, |mut r: Relay| {
         let sound: Vec<u8> = r.wild.shelves[0u64].clips[0u64].ending(40u32)
-        r.wild.replays.push(Replay {
-            voice: ALICE, source: id_of(beast), body: true, polite: true, born_ns: 0u64, except: 0u32, dim: 0i32, pos: at(0.0f64), sound: move sound, at: 0u64,
-            sent: 0u32, start_ns: 1u64, reach: 32u8, pitch: pitch_to_wire(6.0f32), look: 0u8,
-        })
+        let again: Replay = Replay.new(ALICE, id_of(beast), 0i32, at(0.0f64), move sound, 1u64)
+        again.follow = beast
+        again.polite = true
+        again.pitch = pitch_to_wire(6.0f32)
+        r.wild.say(move again)
         true
     })
     assert said == .Some(true)
@@ -795,4 +795,151 @@ test "caves echo, closets and fields do not" {
         }
     }
     marrow.sim_close(move s)
+}
+/// Makes a player on the server stand, sneak or lie dead.
+priv fn pose(t: Town, who: u32, flags: u32) {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.flags = flags
+    v.max_health = 20.0f32
+    v.health = if (flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { 0.0f32 } else { 20.0f32 }
+    marrow.sim_set_player_vitals(t.server, who, .Some(v))
+}
+
+priv fn put(t: Town, who: u32, pos: marrow.Vec3d) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(t.server, |mut st: marrow.SimState| {
+        for i in 0u64..st.players.len() { if st.players[i].id == who { st.players[i].pos = pos } }
+    })
+}
+
+/// Something about the voice Bob met last, or `.None` when he has heard nobody.
+priv fn latest(t: Town, look: (Speaker) -> bool) -> Option<bool> {
+    provide { marrow.SimHost(t.bob) } {
+        let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return .None }
+        let n: u64 = lease.value.client[0u64].ears.speakers.len()
+        let v: Option<bool> = if n == 0u64 { .None } else { .Some(look(lease.value.client[0u64].ears.speakers[n - 1u64])) }
+        marrow.state_release<State>(move lease)
+        v
+    }
+}
+
+/// What the server last showed above someone's hotbar.
+priv fn told(t: Town) -> str {
+    let all: Vec<marrow.SimPlayerMessage> = marrow.sim_player_messages(t.server)
+    if all.len() == 0u64 { "" } else { all[all.len() - 1u64].text.clone() }
+}
+
+test "an echo shard keeps what was said into it, and speaks again after a restart" {
+    let t: Town = Town.new(5.0f64)
+    defer Town.close(move t)
+    hold(t.server, ALICE, 0u64, "minecraft:echo_shard")
+    pose(t, ALICE, 0u32)
+    t.run(70u32)
+    plain(t.alice)
+    pose(t, ALICE, marrow.PLAYER_FLAG_SNEAKING)
+    t.run(20u32)
+    assert told(t).starts_with("This echo shard is empty")
+    pose(t, ALICE, 0u32)
+    t.run(20u32)
+    t.talk(90u32)
+    assert told(t).starts_with("The shard keeps your voice")
+    t.run(120u32)
+
+    // The server starts again, with nothing but the saved world.
+    provide { marrow.SimHost(t.server) } { on_shutdown() }
+    t.run(80u32)
+    let before: u64 = t.heard.len()
+    let _: Vec<marrow.SimAct> = marrow.sim_take_acts(t.server)
+    pose(t, ALICE, marrow.PLAYER_FLAG_SNEAKING)
+    t.run(60u32)
+    assert latest(t, |sp: Speaker| sp.id == ALICE && sp.source != ALICE && sp.talking) == .Some(true)
+    // Sculk and monsters fall for it, once.
+    assert marrow.sim_take_acts(t.server).len() == 1u64
+    t.run(120u32)
+    assert loudness_of(t.heard[before..]) > 300.0f32
+    // Holding still does not start it over.
+    assert latest(t, |sp: Speaker| sp.talking) == .Some(false)
+    pose(t, ALICE, 0u32)
+    t.run(20u32)
+    // Putting it away is not sneaking.
+    let messages: u64 = marrow.sim_player_messages(t.server).len()
+    hold(t.server, ALICE, 0u64, "minecraft:stone")
+    t.run(20u32)
+    assert marrow.sim_player_messages(t.server).len() == messages
+}
+
+test "a world keeps only so many shards and forgets the oldest" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    provide { marrow.SimHost(s) } {
+        let shards: Shards = Shards.new()
+        for id in 100u64..165u64 {
+            for f in 0u64..20u64 { assert shards.hear(ALICE, id, [id.to_u8(), 2u8, 3u8], f == 19u64, 1u64) == (f == 19u64) }
+        }
+        assert shard_voice(100u64).len() == 0u64 && shard_voice(101u64).len() == 80u64 && shard_voice(164u64)[1u64] == 164u8
+        // Speaking into an old one again costs no other.
+        for f in 0u64..20u64 { let _: bool = shards.hear(ALICE, 101u64, [9u8], f == 19u64, 1u64) }
+        assert shard_voice(101u64).len() == 40u64 && shard_voice(102u64).len() == 80u64
+        // It is the newest now, so the next to go is another.
+        for f in 0u64..20u64 { let _: bool = shards.hear(ALICE, 200u64, [9u8], f == 19u64, 1u64) }
+        assert shard_voice(101u64).len() == 40u64 && shard_voice(102u64).len() == 0u64 && shard_voice(103u64).len() == 80u64
+        // A click is no sentence, and a long speech is cut off instead of growing for ever.
+        assert !shards.hear(ALICE, 7u64, [9u8], true, 1u64)
+        let frame: [u8; 88] = [1u8; 88]
+        for _ in 0u32..3000u32 { let _: bool = shards.hear(ALICE, 7u64, frame, false, 1u64) }
+        assert shards.hear(ALICE, 7u64, frame, true, 1u64)
+        assert shard_voice(7u64).len() == 470u64 * 89u64
+        assert shards.takes.len() == 0u64
+    }
+    marrow.sim_close(move s)
+}
+
+test "the place where someone died in mid-sentence says it again to whoever comes by" {
+    let t: Town = Town.new(500.0f64)
+    defer Town.close(move t)
+    t.run(70u32)
+    plain(t.alice)
+    t.speaking = true
+    marrow.sim_set_key(t.alice, marrow.KEY_V, true)
+    t.run(90u32)
+    pose(t, ALICE, marrow.PLAYER_FLAG_DEAD)
+    marrow.sim_set_key(t.alice, marrow.KEY_V, false)
+    t.run(2200u32)
+    pose(t, ALICE, 0u32)
+    put(t, ALICE, at(-300.0f64))
+    t.run(10u32)
+    assert latest(t, |sp: Speaker| sp.talking) == .Some(false)
+    put(t, BOB, at(4.0f64))
+    t.run(20u32)
+    // This time it comes from the place, not from everywhere.
+    assert latest(t, |sp: Speaker| sp.id == ALICE && sp.talking && !sp.nowhere() && sp.pos.x.abs() < 0.1f64) == .Some(true)
+    // Staying does not make it repeat, however long.
+    t.run(200u32)
+    for _ in 0u32..80u32 {
+        t.run(60u32)
+        assert inside<u64>(t.server, |mut r: Relay| r.wild.replays.len()) == .Some(0u64)
+    }
+    assert inside<u64>(t.server, |mut r: Relay| r.wild.graves.len()) == .Some(1u64)
+    // Whoever leaves takes their voice along.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(t.server, |mut st: marrow.SimState| { try { let _: marrow.SimPlayer = st.players.remove(0u64)? } catch { std.NotFound { .. } => {} } })
+    t.run(6u32)
+    assert inside<u64>(t.server, |mut r: Relay| r.wild.graves.len()) == .Some(0u64)
+}
+
+test "a villager hums back what it heard" {
+    let t: Town = Town.new(3.0f64)
+    defer Town.close(move t)
+    let far: ai.EntityId = marrow.sim_add_entity(t.server, "minecraft:villager", 0i32, at(9.0f64), 0.3f32, 1.9f32, 20.0f32)
+    t.run(70u32)
+    plain(t.alice)
+    for _ in 0u32..8u32 { t.talk(60u32) }
+    assert inside<u64>(t.server, |mut r: Relay| r.wild.replays.len()) == .Some(0u64)
+    let near: ai.EntityId = marrow.sim_add_entity(t.server, "minecraft:villager", 0i32, at(4.0f64), 0.3f32, 1.9f32, 20.0f32)
+    assert far != near
+    // It does not always feel like it.
+    let tries: u32 = 0u32
+    while tries < 20u32 && inside<u64>(t.server, |mut r: Relay| r.wild.replays.len()) == .Some(0u64) {
+        t.talk(60u32)
+        tries += 1u32
+    }
+    t.run(130u32)
+    assert latest(t, |sp: Speaker| sp.id == ALICE && sp.source != ALICE && sp.look.flags == murmur.LOOK_HUM && sp.look.pitch < 1.0f32 && sp.pos.x == 4.0f64) == .Some(true)
 }

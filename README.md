@@ -18,9 +18,10 @@ Hear the players around you. Proximity voice chat for [Marrow](https://github.co
 - **Sculk and wardens feel it.** A calibrated sensor set to 4 hears talking and one set to 15 hears only shouting, so a door can open when you yell at it.
 - **Animals run from shouts.** Herd your cows by screaming at them.
 - **Yell for real** and it carries like a shout. Earshot learns how loud you normally are.
-- **Parrots repeat you**, higher and a little later.
+- **Parrots repeat you**, higher and a little later. **Villagers hum it back** with their mouths shut: your melody, none of the words.
 - **Something in the dark sounds like your friend.** Every now and then, a monster you cannot see says something a friend said earlier. The HUD shows their name. There is no sign over its head.
 - **Last words.** Die in the middle of a sentence and it stops there. A moment later everyone hears how it ended.
+- **Places remember.** For a day of the game, whoever walks past the spot hears it again. Mind what you shout when you go back for your things.
 
 ![The Fun tab of the settings](docs/fun.png)
 
@@ -30,13 +31,22 @@ Hear the players around you. Proximity voice chat for [Marrow](https://github.co
 | --- | --- |
 | Lightning rod | A radio. Everyone with a rod in the hotbar or off hand hears you, at any distance and in any dimension. Rename it in an anvil to pick a channel. Thunder makes it crackle. |
 | Goat horn | A megaphone that carries three times as far. It wakes everything up. |
+| Echo shard | A recorder. Hold it and talk, up to ten seconds, then sneak and it says it in your voice. |
 | Carved pumpkin or a mob head, worn | A hollow voice |
+
+The name of an echo shard says which recording is in it. Rename two to `diary` and they hold the same one, so you can leave a message in a chest, or send half of a pair to a friend. So can anyone who guesses the name. To monsters and sculk a shard is someone talking: use one as a decoy, or as the key to a door with a calibrated sculk sensor. A shard without a name is your own.
+
+![An echo shard that has just heard something](docs/shard.png)
 
 Slow falling and levitation make you squeak, speed a little less, and slowness makes you drawl. Small players sound small and giants rumble. Voices gurgle under water, and caves echo.
 
 ## Your voice, and who keeps it
 
-For parrots, monsters and last words, the server keeps up to six recent sentences of each player, four seconds at most. They stay in memory, are never written to disk, and are gone when you leave. Turn off **Creatures may repeat me** in the settings and the server keeps nothing of yours.
+For creatures and last words, the server keeps up to six recent sentences of each player, four seconds at most. They stay in memory, are never written to disk, and are gone when you leave.
+
+Echo shards are different, since you talk into them on purpose: what they keep is saved with the world and stays when you leave. A world keeps the 64 latest.
+
+Turn off **Creatures and shards may repeat me** in the settings and the server keeps nothing more of yours, not even in shards. A shard that already has your voice keeps it until someone talks over it.
 
 ## Install
 
@@ -87,7 +97,7 @@ fun.gadgets = "on"
 fun.voices = "on"
 ```
 
-`fun.mimics` is how many minutes pass between talking monsters for each player, on average. `0` turns them off. `fun.creatures` covers monsters, animals and sculk, `fun.gadgets` radios and megaphones, and `fun.voices` size, potions, water and pumpkins.
+`fun.mimics` is how many minutes pass between talking monsters for each player, on average. `0` turns them off. `fun.creatures` covers monsters, animals and sculk, `fun.parrots` villagers too, `fun.last_words` the places that remember them, `fun.gadgets` radios, megaphones and echo shards, and `fun.voices` size, potions, water and pumpkins.
 
 ## How it works
 
@@ -96,7 +106,8 @@ fun.voices = "on"
 | `talk.blood` | Microphone, noise removal, level, and when to send |
 | `relay.blood` | The server: who is in range, and how much one player may send |
 | `looks.blood` | How each player sounds right now, and what they talk through |
-| `wild.blood` | Parrots, monsters with borrowed voices, and last words |
+| `wild.blood` | Parrots and villagers, monsters with borrowed voices, and last words |
+| `shards.blood` | What echo shards keep |
 | `listen.blood` | Playback: one stream for each speaker, delay, gaps, distance and walls |
 | `panel.blood`, `overhead.blood` | HUD, settings screen and the sign over people's heads |
 | `murmur/` | The codec and the voice effects, a package of its own |

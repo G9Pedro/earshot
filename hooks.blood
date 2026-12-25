@@ -174,14 +174,14 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
 pub fn on_shutdown() needs { marrow.Core } { marrow.state_drop<State>() }
 
 /// Refreshes where the players are and goes on with what is being repeated.
-pub fn on_server_tick() needs { marrow.Core, marrow.Net, marrow.WorldRead } {
+pub fn on_server_tick() needs { marrow.Core, marrow.Net, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
     let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
     lease.value.relay.tick()
     marrow.state_release<State>(move lease)
 }
 
 /// Relays voice the moment it arrives.
-pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
     let .Some(lease) = marrow.state_claim<State>(|| State.new()) else { return }
     lease.value.relay.drain()
     marrow.state_release<State>(move lease)

@@ -1,0 +1,97 @@
+/// Echo shards: talk with one in hand and it keeps your voice, sneak with it and it speaks.
+///
+/// The name of a shard says which voice is in it, as the name of a radio says its channel. What is
+/// kept are the packets the player sent, saved with the world.
+namespace earshot
+
+priv const MOST_SHARDS: u64 = 64u64
+// Ten seconds of frames at the size a client sends them, each after a byte with its length.
+priv const SHARD_BYTES: u64 = 470u64 * (FRAME_BYTES + 1u64)
+priv const SHARD_LEAST: u32 = 14u32
+priv const SHARD_PAUSE_NS: u64 = 1_000_000_000u64
+// Save key of the list of shards, oldest first.
+priv const SHARD_LIST: u64 = 1u64
+
+/// What someone is saying into a shard right now.
+pub struct Take {
+    /// Who is talking.
+    pub player: u32
+    priv shard: u64
+    priv sound: Vec<u8>
+    priv frames: u32
+    priv heard_ns: u64
+}
+
+/// Everyone who is talking into a shard.
+pub struct Shards {
+    /// One for each of them.
+    pub takes: Vec<Take>
+}
+
+/// Nobody yet.
+pub fn Shards.new() -> Shards { Shards { takes: Vec.new<Take>() } }
+
+/// Whether `player` is in the middle of a sentence with a shard in hand.
+pub fn Shards.busy(s: Shards, player: u32, now: u64) -> bool {
+    for t in s.takes {
+        if t.player == player && now < t.heard_ns + SHARD_PAUSE_NS { return true }
+    }
+    false
+}
+
+/// Takes one frame that `player` says into `shard`. Returns whether the shard now keeps a sentence.
+pub fn Shards.hear(mut s: Shards, player: u32, shard: u64, sound: [u8], last: bool, now: u64) -> bool needs { marrow.Save } {
+    let i: u64 = 0u64
+    while i < s.takes.len() {
+        // Unfinished ones: the player left, put the shard away or took another one.
+        let over: bool = now >= s.takes[i].heard_ns + SHARD_PAUSE_NS || (s.takes[i].player == player && s.takes[i].shard != shard)
+        if over { s.drop_take(i) } else if s.takes[i].player == player { break } else { i += 1u64 }
+    }
+    if i == s.takes.len() { s.takes.push(Take { player, shard, sound: Vec.new<u8>(), frames: 0u32, heard_ns: now }) }
+    s.takes[i].heard_ns = now
+    if sound.len() <= 255u64 && s.takes[i].sound.len() + sound.len() + 1u64 <= SHARD_BYTES {
+        s.takes[i].sound.push(sound.len().to_u8())
+        s.takes[i].sound.push_bytes(sound)
+        s.takes[i].frames += 1u32
+    }
+    if !last { return false }
+    let good: bool = s.takes[i].frames >= SHARD_LEAST && shard_store(shard, s.takes[i].sound.view_of())
+    s.drop_take(i)
+    good
+}
+
+priv fn Shards.drop_take(mut s: Shards, i: u64) { try { let _: Take = s.takes.remove(i)? } catch { std.NotFound { .. } => {} } }
+
+/// What `shard` keeps, empty for nothing.
+pub fn shard_voice(shard: u64) -> Vec<u8> needs { marrow.Save } {
+    let out: Vec<u8> = Vec.filled<u8>(SHARD_BYTES, 0u8)
+    let n: i64 = marrow.Save.load_blob(shard, mut out)
+    out.truncate(if n > 0i64 && n.to_u64() <= SHARD_BYTES { n.to_u64() } else { 0u64 })
+    out
+}
+
+/// Saves a voice. A world keeps so many, and then the one that was made first is lost.
+priv fn shard_store(shard: u64, sound: [u8]) -> bool needs { marrow.Save } {
+    let raw: [u8; 512] = [0u8; 512]
+    let n: i64 = marrow.Save.load_blob(SHARD_LIST, mut raw)
+    let had: u64 = if n > 0i64 { std.num.min(n.to_u64() / 8u64, MOST_SHARDS) } else { 0u64 }
+    let list: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let known: bool = false
+    for k in 0u64..had {
+        if get_u64(raw, k * 8u64) == shard { known = true }
+    }
+    for k in 0u64..had {
+        let id: u64 = get_u64(raw, k * 8u64)
+        if id == shard { continue }
+        if !known && had == MOST_SHARDS && k == 0u64 {
+            let nothing: [u8; 0] = []
+            let _: bool = marrow.Save.save_blob(id, nothing)
+            continue
+        }
+        list.push_bytes(raw[k * 8u64..k * 8u64 + 8u64])
+    }
+    for b in 0u32..8u32 { list.push(((shard >> (b * 8u32).to_u64()) & 0xFFu64).to_u8()) }
+    marrow.Save.save_blob(shard, sound) && marrow.Save.save_blob(SHARD_LIST, list.view_of())
+}
+
+priv fn get_u64(b: [u8], at: u64) -> u64 { get_u32(b, at).to_u64() | (get_u32(b, at + 4u64).to_u64() << 32u64) }

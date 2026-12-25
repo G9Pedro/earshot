@@ -50,6 +50,8 @@ pub struct Voice {
     pub tuned: bool
     /// Which radios hear each other.
     pub channel: u64
+    /// Which echo shard they hold, `0` for none.
+    pub shard: u64
     /// Whether they are a spectator.
     pub ghost: bool
     /// Whether they are dead.
@@ -60,7 +62,9 @@ pub struct Voice {
 
 /// An ordinary voice and empty hands.
 pub fn Voice.new() -> Voice {
-    Voice { pitch: PLAIN_PITCH, look: 0u8, radio: false, tuned: false, channel: 0u64, ghost: false, dead: false, storm: false }
+    Voice {
+        pitch: PLAIN_PITCH, look: 0u8, radio: false, tuned: false, channel: 0u64, shard: 0u64, ghost: false, dead: false, storm: false,
+    }
 }
 
 /// The hash Marrow knows a vanilla name by.
@@ -101,6 +105,21 @@ pub fn channel_of(name: [u8]) -> u64 {
     if from == to { 0u64 } else { prim.id_hash_full(clean[from..to]) }
 }
 
+/// `channel_of` the name on what player `id` has in slot `at`.
+priv fn name_on(id: u32, at: u16) -> u64 needs { marrow.WorldRead } {
+    let name: [u8; 64] = [0u8; 64]
+    let n: u64 = marrow.WorldRead.player_item_text(id, at, marrow.ITEM_TEXT_CUSTOM_NAME, 0u32, mut name).to_u64()
+    channel_of(name[0u64..std.num.min(n, 64u64)])
+}
+
+/// The voice that a shard without a name keeps: one for each player, the same after they come back.
+priv fn own_shard(id: u32) -> u64 needs { marrow.WorldRead } {
+    match marrow.WorldRead.player_uuid(id) {
+        .Some((hi, lo)) => hi ^ lo,
+        .None => id.to_u64(),
+    }
+}
+
 /// Semitones up for a player `width` blocks wide: a mouse squeaks and a giant rumbles.
 pub fn size_shift(width: f32) -> f32 {
     // Someone asleep is a small box that says nothing about their size.
@@ -123,13 +142,15 @@ pub fn Voice.of(id: u32, dim: i32, mouth: marrow.Vec3d, rules: Rules) -> Voice n
             let item: marrow.StackHandle = marrow.WorldRead.player_slot_get(id, at)
             let held: bool = at == hand || at == 40u16
             if is_radio(item) && (!v.tuned || (held && !v.radio)) {
-                let name: [u8; 64] = [0u8; 64]
-                let n: u64 = marrow.WorldRead.player_item_text(id, at, marrow.ITEM_TEXT_CUSTOM_NAME, 0u32, mut name).to_u64()
-                v.channel = channel_of(name[0u64..std.num.min(n, 64u64)])
+                v.channel = name_on(id, at)
                 v.tuned = true
                 v.radio = held
             }
             if held && among(item, ["minecraft:goat_horn"]) { look = look | murmur.LOOK_HORN }
+            if at == hand && among(item, ["minecraft:echo_shard"]) {
+                v.shard = name_on(id, at)
+                if v.shard == 0u64 { v.shard = own_shard(id) }
+            }
         }
         if v.radio && marrow.WorldRead.world_info(dim) is .Some(sky) && sky.thunder > 0.5f32 {
             v.storm = marrow.WorldRead.sees_sky(dim, mouth.x.floor().to_i32(), mouth.y.floor().to_i32() + 1i32, mouth.z.floor().to_i32())

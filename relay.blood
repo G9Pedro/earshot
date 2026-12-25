@@ -31,6 +31,7 @@ pub struct Seat {
     priv noise_ns: u64
     priv allowance: f32
     priv ready: bool
+    priv sneaks: bool
 }
 
 /// Everything the server keeps: where the players are and how fast each may talk.
@@ -41,6 +42,8 @@ pub struct Relay {
     pub rules: Rules
     /// What creatures remember and repeat.
     pub wild: Wild
+    /// What is being said into echo shards.
+    pub shards: Shards
     /// Players on the server.
     pub seats: Vec<Seat>
     priv last_ns: u64
@@ -50,7 +53,8 @@ pub struct Relay {
 /// An empty relay with default ranges.
 pub fn Relay.new() -> Relay {
     Relay {
-        ranges: Ranges.new(), rules: Rules.new(), wild: Wild.new(), seats: Vec.with_capacity<Seat>(16u64), last_ns: 0u64, ticks: 0u64,
+        ranges: Ranges.new(), rules: Rules.new(), wild: Wild.new(), shards: Shards.new(), seats: Vec.with_capacity<Seat>(16u64),
+        last_ns: 0u64, ticks: 0u64,
     }
 }
 
@@ -85,7 +89,7 @@ priv fn find_seat(seats: [Seat], id: u32) -> Option<u64> {
 }
 
 /// Refreshes the player table. Runs once a server tick, so relaying a frame costs no world lookups.
-pub fn Relay.tick(mut relay: Relay) needs { marrow.Core, marrow.Net, marrow.WorldRead } {
+pub fn Relay.tick(mut relay: Relay) needs { marrow.Core, marrow.Net, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
     let now: u64 = marrow.Core.wall_time_ns()
     let gone: u64 = if relay.last_ns != 0u64 && now > relay.last_ns { now - relay.last_ns } else { 0u64 }
     relay.last_ns = now
@@ -113,7 +117,7 @@ pub fn Relay.tick(mut relay: Relay) needs { marrow.Core, marrow.Net, marrow.Worl
             .None => {
                 relay.seats.push(Seat {
                     id: ids[k], dim: 0i32, pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
-                    yaw: 0.0f32, voice: Voice.new(), noise_ns: 0u64, allowance: BURST, ready: false,
+                    yaw: 0.0f32, voice: Voice.new(), noise_ns: 0u64, allowance: BURST, ready: false, sneaks: true,
                 })
                 relay.seats.len() - 1u64
             }
@@ -127,12 +131,50 @@ pub fn Relay.tick(mut relay: Relay) needs { marrow.Core, marrow.Net, marrow.Worl
                 seat.dim = marrow.WorldRead.player_dim(seat.id)
                 if !seat.ready || (relay.ticks + k) % LOOK_EVERY == 0u64 { seat.voice = Voice.of(seat.id, seat.dim, seat.pos, relay.rules) }
                 seat.ready = true
+                if seat.voice.shard == 0u64 {
+                    // Whoever takes one in hand while sneaking has to sneak again.
+                    seat.sneaks = true
+                } else {
+                    let sneaks: bool = is_sneaking(seat.id)
+                    if sneaks && !seat.sneaks { relay.recall(seat, now) }
+                    seat.sneaks = sneaks
+                }
             }
             .None => { seat.ready = false }
         }
         relay.seats[at] = seat
     }
     relay.wild.tick(relay.seats.view_of(), relay.rules, now)
+}
+
+priv fn is_sneaking(player: u32) -> bool needs { marrow.WorldRead } {
+    match marrow.WorldRead.player_vitals(player) {
+        .Some(vit) => (vit.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32,
+        .None => false,
+    }
+}
+
+/// Lets the shard that `from` holds speak. To everything with ears it is as good as talking.
+priv fn Relay.recall(mut relay: Relay, from: Seat, now: u64) needs { marrow.Save, marrow.WorldWrite } {
+    if from.voice.dead || from.voice.ghost || relay.shards.busy(from.id, now) { return }
+    for r in relay.wild.replays {
+        if r.follow == entity_of(from.id) { return }
+    }
+    let sound: Vec<u8> = shard_voice(from.voice.shard)
+    if sound.len() == 0u64 {
+        tell(from.id, "This echo shard is empty. Hold it and talk.")
+        return
+    }
+    if relay.rules.hear { relay.disturb(from, .Normal) }
+    let r: Replay = Replay.new(from.id, relay.wild.mouth(), from.dim, from.pos, move sound, now)
+    r.follow = entity_of(from.id)
+    r.reach = relay.ranges.normal
+    relay.wild.say(move r)
+}
+
+/// Shows `text` above the hotbar of `player`.
+priv fn tell(player: u32, text: str) needs { marrow.WorldWrite } {
+    let _: bool = marrow.WorldWrite.send_player_message(player, marrow.MSG_KIND_ACTIONBAR, text)
 }
 
 /// Squared distance between two points.
@@ -165,7 +207,7 @@ priv fn Relay.disturb(relay: Relay, talker: Seat, l: Loudness) needs { marrow.Wo
 }
 
 /// Handles one message from `sender`.
-pub fn Relay.receive(mut relay: Relay, sender: u32, msg: [u8]) needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+pub fn Relay.receive(mut relay: Relay, sender: u32, msg: [u8]) needs { marrow.Core, marrow.Net, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
     if msg.len() == 0u64 || sender == 0u32 { return }
     let down: u64 = marrow.channel_hash(CHANNEL_DOWN)
     if msg[0u64] == MSG_HELLO {
@@ -193,8 +235,12 @@ pub fn Relay.receive(mut relay: Relay, sender: u32, msg: [u8]) needs { marrow.Co
 
     if !talker.voice.ghost && (msg[1u64] & FLAG_NO_COPY) == 0u8 {
         let ended: bool = relay.wild.record(sender, sound, last, now)
-        if ended && relay.rules.parrots { relay.wild.parrot(talker, now) }
+        if ended && relay.rules.parrots { relay.wild.answer(talker, now) }
+        if talker.voice.shard != 0u64 && relay.shards.hear(sender, talker.voice.shard, sound, last, now) {
+            tell(sender, "The shard keeps your voice. Sneak to hear it.")
+        }
     } else if last {
+        if talker.voice.shard != 0u64 { tell(sender, "Your settings do not let anything repeat you.") }
         relay.wild.forget(sender)
     }
 
@@ -225,7 +271,7 @@ pub fn Relay.receive(mut relay: Relay, sender: u32, msg: [u8]) needs { marrow.Co
 }
 
 /// Drains everything the clients sent.
-pub fn Relay.drain(mut relay: Relay) needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+pub fn Relay.drain(mut relay: Relay) needs { marrow.Core, marrow.Net, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
     let up: u64 = marrow.channel_hash(CHANNEL_UP)
     let buf: [u8; 256] = [0u8; 256]
     while marrow.Net.recv(up, mut buf) is .Some((sender, len)) {

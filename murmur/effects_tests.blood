@@ -46,7 +46,7 @@ test "hops do not click" {
 }
 
 test "every look stays in range, is heard, and ends" {
-    for flags in [LOOK_RADIO, LOOK_RADIO | LOOK_STORM, LOOK_HORN, LOOK_WATER, LOOK_HOLLOW, LOOK_GHOST] {
+    for flags in [LOOK_RADIO, LOOK_RADIO | LOOK_STORM, LOOK_HORN, LOOK_WATER, LOOK_HOLLOW, LOOK_GHOST, LOOK_HUM] {
         let v = talk(60, 120.0)
         let before = level_db(rms(v, 0, v.len()))
         let look = Look { pitch: 1.0, flags, room: 0.0 }
@@ -64,6 +64,20 @@ test "every look stays in range, is heard, and ends" {
         assert frames < 200
         assert flags != LOOK_GHOST || frames > 40
     }
+}
+
+/// Loudness of a tone after a look, compared with before, in dB.
+priv fn passes(hz: f64, flags: u32) -> f32 {
+    let v = sine(40, hz, 6000.0)
+    let before = level_db(rms(v, 10 * FRAME, 40 * FRAME))
+    let _ = looked(mut v, Look { pitch: 1.0, flags, room: 0.0 })
+    level_db(rms(v, 10 * FRAME, 40 * FRAME)) - before
+}
+
+test "a hum keeps the melody and loses the words" {
+    // Notes people speak at, against the sounds that tell vowels and consonants apart.
+    for note in [110.0f64, 160.0f64, 230.0f64] { assert passes(note, LOOK_HUM) > -3.0 }
+    for word in [1200.0f64, 2500.0f64, 5000.0f64] { assert passes(word, LOOK_HUM) < -24.0 }
 }
 
 test "a cave rings longer than a cellar" {
