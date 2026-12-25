@@ -206,5 +206,6 @@ pub fn pitch_from_wire(p: u8) -> f32 { if p == PLAIN_PITCH { 1.0f32 } else { ((p
 
 /// Wire value for a shift of so many semitones, 24 at most either way.
 pub fn pitch_to_wire(semitones: f32) -> u8 { (128.5f32 + clamp(semitones, -24.0f32, 24.0f32) * 4.0f32).floor().to_u8() }
+
 /// Frames from `a` forward to `b`, counting across the wrap. Over 32767 means `b` is behind `a`.
 pub fn seq_ahead(a: u16, b: u16) -> u32 { (b.to_u32() + 65536u32 - a.to_u32()) & 0xFFFFu32 }

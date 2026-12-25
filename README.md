@@ -40,7 +40,7 @@ For parrots, monsters and last words, the server keeps up to six recent sentence
 
 ## Install
 
-Earshot 0.0.1 runs on [Marrow 0.3.6](https://github.com/MarrowMC/marrow/releases). This version needs the first release after 0.3.6 that has [`Act.noise`](https://github.com/MarrowMC/marrow/pull/447).
+Earshot needs [Marrow 0.3.7](https://github.com/MarrowMC/marrow/releases) or newer.
 
 To build it, unpack `marrow-sdk` from the same release, then run this in the Earshot folder:
 

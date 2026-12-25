@@ -223,6 +223,7 @@ pub fn Relay.receive(mut relay: Relay, sender: u32, msg: [u8]) needs { marrow.Co
         }
     }
 }
+
 /// Drains everything the clients sent.
 pub fn Relay.drain(mut relay: Relay) needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
     let up: u64 = marrow.channel_hash(CHANNEL_UP)
