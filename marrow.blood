@@ -5,7 +5,7 @@ Mod {
     side: .Both
     sdk: "^0.3.6"
     mc: ["26.4.1"]
-    caps: [.Hud, .Input, .Net, .WorldRead, .Save, .Audio, .Mic, .Render]
+    caps: [.Hud, .Input, .Net, .WorldRead, .WorldWrite, .Save, .Audio, .Mic, .Render]
     hooks: [.Init, .Shutdown, .ServerTick, .ClientTick, .NetC2s, .FrameBegin, .Hud2d, .WorldRenderInstanced, .ConfigReload]
     deps: []
 }

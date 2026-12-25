@@ -1,0 +1,339 @@
+/// Voices without a player behind them: parrots that repeat people, monsters that borrow a
+/// friend's voice, and the last words of the dead.
+///
+/// The server keeps the last few sentences of everyone who allows it, in memory only, and forgets
+/// them when they leave. It never looks inside: a sentence is the same packets the player sent.
+namespace earshot
+
+// A frame lasts 1024/48000 s.
+priv const FRAME_NS: u64 = 21_333_333u64
+priv const SECOND: u64 = 1_000_000_000u64
+priv const TAPE_FRAMES: u32 = 188u32
+priv const SHORTEST: u32 = 28u32
+priv const KEPT: u64 = 6u64
+priv const LAST_WORDS: u32 = 140u32
+priv const PARROT_FRAMES: u32 = 84u32
+priv const PARROT_EARS: f64 = 12.0f64
+priv const MIMIC_NEAR: f64 = 7.0f64
+priv const MIMIC_FAR: f64 = 26.0f64
+// Frames sent ahead of time, so that a server tick may come late.
+priv const AHEAD: u64 = 5u64
+priv const MOST_REPLAYS: u64 = 24u64
+
+/// A sentence: packets, each after a byte with its length.
+pub struct Clip {
+    /// The packets.
+    pub sound: Vec<u8>
+    /// How many.
+    pub frames: u32
+    /// When it ended.
+    pub ended_ns: u64
+}
+
+/// The last `keep` frames of a sentence.
+pub fn Clip.ending(c: Clip, keep: u32) -> Vec<u8> {
+    let at: u64 = 0u64
+    let left: u32 = c.frames
+    while left > keep && at < c.sound.len() {
+        at += c.sound[at].to_u64() + 1u64
+        left -= 1u32
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(c.sound.len() - at)
+    out.push_bytes(c.sound[at..])
+    out
+}
+
+/// What is remembered of one player.
+pub struct Shelf {
+    /// Whose voice it is.
+    pub player: u32
+    /// Their latest sentences, oldest first.
+    pub clips: Vec<Clip>
+    priv tape: Vec<u8>
+    priv frames: u32
+    priv spoke_ns: u64
+    priv fright_ns: u64
+    priv parrot_ns: u64
+    priv was_dead: bool
+}
+
+/// A sentence that is being said again.
+pub struct Replay {
+    /// Whose voice it is.
+    pub voice: u32
+    /// Entity id of what says it, or a made-up one for the dead.
+    pub source: u32
+    /// Whether it follows an entity.
+    pub body: bool
+    /// Whether it waits until the one it repeats has stopped talking.
+    pub polite: bool
+    priv born_ns: u64
+    /// Whom not to send it to, `0` for nobody.
+    pub except: u32
+    priv dim: i32
+    priv pos: marrow.Vec3d
+    priv sound: Vec<u8>
+    priv at: u64
+    priv sent: u32
+    priv start_ns: u64
+    priv reach: u8
+    priv pitch: u8
+    priv look: u8
+}
+
+/// Everything remembered and everything being repeated.
+pub struct Wild {
+    /// One for each player who has spoken or can be frightened.
+    pub shelves: Vec<Shelf>
+    /// What is being repeated now.
+    pub replays: Vec<Replay>
+    priv seed: u64
+}
+
+/// Nothing heard yet.
+pub fn Wild.new() -> Wild { Wild { shelves: Vec.new<Shelf>(), replays: Vec.new<Replay>(), seed: 0u64 } }
+
+/// An even random number from 0 up to 1.
+pub fn Wild.chance(mut w: Wild) -> f32 {
+    if w.seed == 0u64 { w.seed = 0x9E3779B97F4A7C15u64 }
+    w.seed = w.seed ^ (w.seed << 13u64)
+    w.seed = w.seed ^ (w.seed >> 7u64)
+    w.seed = w.seed ^ (w.seed << 17u64)
+    ((w.seed >> 40u64) & 0xFF_FFFFu64).to_f32() / 16777216.0f32
+}
+
+priv fn Wild.shelf(mut w: Wild, player: u32, now: u64) -> u64 {
+    for i in 0u64..w.shelves.len() {
+        if w.shelves[i].player == player { return i }
+    }
+    if w.seed == 0u64 { w.seed = now | 1u64 }
+    w.shelves.push(Shelf {
+        player, clips: Vec.new<Clip>(), tape: Vec.new<u8>(), frames: 0u32, spoke_ns: 0u64, fright_ns: 0u64, parrot_ns: 0u64,
+        was_dead: false,
+    })
+    w.shelves.len() - 1u64
+}
+
+/// Puts what is on the tape on the shelf. Returns whether it was long enough to be worth it.
+priv fn Shelf.finish(mut s: Shelf) -> bool {
+    let good: bool = s.frames >= SHORTEST
+    if good {
+        if s.clips.len() >= KEPT { try { let _: Clip = s.clips.remove(0u64)? } catch { std.NotFound { .. } => {} } }
+        let sound: Vec<u8> = std.mem.replace<Vec<u8>>(mut s.tape, Vec.new<u8>())
+        s.clips.push(Clip { sound: move sound, frames: s.frames, ended_ns: s.spoke_ns })
+    }
+    s.tape.clear()
+    s.frames = 0u32
+    good
+}
+
+/// Remembers one frame that `player` said. Returns whether that ended a sentence worth repeating.
+pub fn Wild.record(mut w: Wild, player: u32, sound: [u8], last: bool, now: u64) -> bool {
+    let i: u64 = w.shelf(player, now)
+    if now > w.shelves[i].spoke_ns + SECOND { let _: bool = w.shelves[i].finish() }
+    w.shelves[i].spoke_ns = now
+    if sound.len() > 255u64 { return false }
+    w.shelves[i].tape.push(sound.len().to_u8())
+    w.shelves[i].tape.push_bytes(sound)
+    w.shelves[i].frames += 1u32
+    if last || w.shelves[i].frames >= TAPE_FRAMES { w.shelves[i].finish() } else { false }
+}
+
+/// Drops everything `player` said, for someone who left or does not want to be repeated.
+pub fn Wild.forget(mut w: Wild, player: u32) {
+    for i in 0u64..w.shelves.len() {
+        if w.shelves[i].player == player {
+            w.shelves[i].clips.clear()
+            w.shelves[i].tape.clear()
+            w.shelves[i].frames = 0u32
+        }
+    }
+    let i: u64 = 0u64
+    while i < w.replays.len() {
+        if w.replays[i].voice == player { w.drop_replay(i) } else { i += 1u64 }
+    }
+}
+
+priv fn Wild.drop_replay(mut w: Wild, i: u64) { try { let _: Replay = w.replays.remove(i)? } catch { std.NotFound { .. } => {} } }
+
+/// Lets a parrot near `from` repeat the end of what they just said.
+pub fn Wild.parrot(mut w: Wild, from: Seat, now: u64) needs { marrow.WorldRead } {
+    let i: u64 = w.shelf(from.id, now)
+    if now < w.shelves[i].parrot_ns || w.replays.len() >= MOST_REPLAYS || w.chance() > 0.6f32 { return }
+    let found: [ai.EntityId; 128] = [ai.EntityId { bits: 0u64 }; 128]
+    let n: u64 = marrow.WorldRead.entity_query_box(from.dim, around(from.pos, 0.0f64 - PARROT_EARS), around(from.pos, PARROT_EARS), mut found).to_u64()
+    let parrot: u64 = name_hash("minecraft:parrot")
+    let skip: f32 = w.chance()
+    let pick: Option<ai.EntityId> = .None
+    for k in 0u64..n {
+        let .Some(e) = marrow.WorldRead.entity_get(found[k]) else { continue }
+        if e.type_hash != parrot || (e.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 { continue }
+        pick = .Some(found[k])
+        if skip < 0.5f32 { break }
+    }
+    let .Some(bird) = pick else { return }
+    w.shelves[i].parrot_ns = now + 15u64 * SECOND
+    let last: u64 = w.shelves[i].clips.len()
+    if last == 0u64 { return }
+    let pitch: u8 = pitch_to_wire(6.0f32 + 3.0f32 * w.chance())
+    let start: u64 = now + SECOND + (w.chance() * 2.0e9f32).to_u64()
+    w.replays.push(Replay {
+        voice: from.id, source: id_of(bird), body: true, polite: true, born_ns: now, except: 0u32, dim: from.dim, pos: from.pos,
+        sound: w.shelves[i].clips[last - 1u64].ending(PARROT_FRAMES), at: 0u64, sent: 0u32, start_ns: start, reach: 24u8, pitch, look: 0u8,
+    })
+}
+
+priv fn around(p: marrow.Vec3d, d: f64) -> marrow.Vec3d { marrow.Vec3d { x: p.x + d, y: p.y + d, z: p.z + d } }
+
+/// Network id of an entity.
+pub fn id_of(e: ai.EntityId) -> u32 { (e.bits & 0xFFFF_FFFFu64).to_u32() }
+
+/// Finds a monster near `prey` that they cannot see right now.
+priv fn lurker(prey: Seat) -> Option<ai.EntityId> needs { marrow.WorldRead } {
+    let found: [ai.EntityId; 128] = [ai.EntityId { bits: 0u64 }; 128]
+    let n: u64 = marrow.WorldRead.entity_query_box(prey.dim, around(prey.pos, 0.0f64 - MIMIC_FAR), around(prey.pos, MIMIC_FAR), mut found).to_u64()
+    let yaw: f64 = prey.yaw.to_f64() * std.f64.PI / 180.0f64
+    for k in 0u64..n {
+        let .Some(e) = marrow.WorldRead.entity_get(found[k]) else { continue }
+        if (e.flags & marrow.ENTITY_FLAG_HOSTILE) == 0u32 || (e.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 { continue }
+        let chest: marrow.Vec3d = marrow.Vec3d { x: e.pos.x, y: (e.bb_min.y + e.bb_max.y) * 0.5f64, z: e.pos.z }
+        let d: f64 = distance_sq(chest, prey.pos).sqrt()
+        if d < MIMIC_NEAR || d > MIMIC_FAR { continue }
+        let ahead: f64 = ((chest.x - prey.pos.x) * (0.0f64 - yaw.sin()) + (chest.z - prey.pos.z) * yaw.cos()) / d
+        if ahead < 0.1f64 || wall_between(prey.dim, prey.pos, chest) > 0.0f32 { return .Some(found[k]) }
+    }
+    .None
+}
+
+/// Now and then, lets a monster near a player speak with the voice of someone who is not there.
+priv fn Wild.haunt(mut w: Wild, seats: [Seat], every: u8, now: u64) needs { marrow.WorldRead } {
+    if every == 0u8 || seats.len() == 0u64 { return }
+    // One player a tick is plenty, and it spreads the searching.
+    let prey: Seat = seats[(w.chance() * seats.len().to_f32()).to_u64() % seats.len()]
+    if !prey.ready || prey.voice.ghost || prey.voice.dead { return }
+    let i: u64 = w.shelf(prey.id, now)
+    if w.shelves[i].fright_ns == 0u64 {
+        let wait: f32 = every.to_f32() * 60.0f32 * (0.4f32 + 1.2f32 * w.chance())
+        w.shelves[i].fright_ns = now + (wait * 1.0e9f32).to_u64()
+        return
+    }
+    if now < w.shelves[i].fright_ns || w.replays.len() >= MOST_REPLAYS { return }
+    // Nobody falls for a friend who stands next to them. Alone, one's own voice does nicely.
+    let voices: Vec<u64> = Vec.new<u64>()
+    for k in 0u64..w.shelves.len() {
+        if w.shelves[k].clips.len() == 0u64 { continue }
+        let who: u32 = w.shelves[k].player
+        let near: bool = who == prey.id && seats.len() > 1u64
+        for s in seats {
+            if s.id == who && who != prey.id && s.dim == prey.dim && distance_sq(s.pos, prey.pos) < 900.0f64 { near = true }
+        }
+        if !near { voices.push(k) }
+    }
+    if voices.len() == 0u64 {
+        w.shelves[i].fright_ns = now + 10u64 * SECOND
+        return
+    }
+    let .Some(beast) = lurker(prey) else {
+        w.shelves[i].fright_ns = now + 4u64 * SECOND
+        return
+    }
+    let k: u64 = voices[(w.chance() * voices.len().to_f32()).to_u64() % voices.len()]
+    let c: u64 = (w.chance() * w.shelves[k].clips.len().to_f32()).to_u64() % w.shelves[k].clips.len()
+    // Almost right.
+    let pitch: u8 = pitch_to_wire(0.0f32 - 0.6f32 * w.chance())
+    w.replays.push(Replay {
+        voice: w.shelves[k].player, source: id_of(beast), body: true, polite: false, born_ns: now, except: 0u32, dim: prey.dim, pos: prey.pos,
+        sound: w.shelves[k].clips[c].ending(TAPE_FRAMES), at: 0u64, sent: 0u32, start_ns: now, reach: 32u8, pitch, look: 0u8,
+    })
+    w.shelves[i].fright_ns = 0u64
+}
+
+/// Lets everyone else hear the last words of whoever just died.
+priv fn Wild.mourn(mut w: Wild, seats: [Seat], on: bool, now: u64) {
+    for s in seats {
+        if !s.ready { continue }
+        let i: u64 = w.shelf(s.id, now)
+        let died: bool = s.voice.dead && !w.shelves[i].was_dead
+        w.shelves[i].was_dead = s.voice.dead
+        if !died { continue }
+        let _: bool = w.shelves[i].finish()
+        let n: u64 = w.shelves[i].clips.len()
+        if !on || n == 0u64 || now > w.shelves[i].clips[n - 1u64].ended_ns + 6u64 * SECOND || w.replays.len() >= MOST_REPLAYS { continue }
+        w.replays.push(Replay {
+            voice: s.id, source: s.id ^ 0x4000_0000u32, body: false, polite: false, born_ns: now, except: s.id, dim: s.dim, pos: s.pos,
+            sound: w.shelves[i].clips[n - 1u64].ending(LAST_WORDS), at: 0u64, sent: 0u32, start_ns: now + 1_300_000_000u64, reach: 0u8,
+            pitch: pitch_to_wire(-1.0f32), look: murmur.LOOK_GHOST.to_u8(),
+        })
+    }
+}
+
+/// Goes on with everything that is being repeated. Runs once a server tick.
+pub fn Wild.tick(mut w: Wild, seats: [Seat], rules: Rules, now: u64) needs { marrow.Net, marrow.WorldRead } {
+    let i: u64 = 0u64
+    while i < w.shelves.len() {
+        let here: bool = false
+        for s in seats {
+            if s.id == w.shelves[i].player { here = true }
+        }
+        if here {
+            i += 1u64
+        } else {
+            let gone: u32 = w.shelves[i].player
+            w.forget(gone)
+            try { let _: Shelf = w.shelves.remove(i)? } catch { std.NotFound { .. } => { i += 1u64 } }
+        }
+    }
+    w.mourn(seats, rules.last_words, now)
+    w.haunt(seats, rules.mimics, now)
+    i = 0u64
+    while i < w.replays.len() {
+        if w.go_on(i, seats, now) { i += 1u64 } else { w.drop_replay(i) }
+    }
+}
+
+/// Sends what is due of replay `i`. Returns whether there is more to come.
+priv fn Wild.go_on(mut w: Wild, i: u64, seats: [Seat], now: u64) -> bool needs { marrow.Net, marrow.WorldRead } {
+    if now < w.replays[i].start_ns { return true }
+    if w.replays[i].polite && w.replays[i].sent == 0u32 {
+        // Parrots do not talk over people. They wait for a pause, but not forever.
+        let voice: u32 = w.replays[i].voice
+        for s in w.shelves {
+            if s.player == voice && now < s.spoke_ns + 600_000_000u64 {
+                w.replays[i].start_ns = now + 200_000_000u64
+                return now < w.replays[i].born_ns + 30u64 * SECOND
+            }
+        }
+    }
+    if w.replays[i].body {
+        let .Some(e) = marrow.WorldRead.entity_get(entity_of(w.replays[i].source)) else { return false }
+        if (e.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 { return false }
+        w.replays[i].pos = marrow.Vec3d { x: e.pos.x, y: e.bb_min.y + (e.bb_max.y - e.bb_min.y) * 0.85f64, z: e.pos.z }
+        w.replays[i].dim = e.dim
+    }
+    let due: u64 = (now - w.replays[i].start_ns) / FRAME_NS + AHEAD
+    let down: u64 = marrow.channel_hash(CHANNEL_DOWN)
+    let out: [u8; 256] = [0u8; 256]
+    let reach: f64 = w.replays[i].reach.to_f64()
+    while w.replays[i].sent.to_u64() < due {
+        let at: u64 = w.replays[i].at
+        if at >= w.replays[i].sound.len() { return false }
+        let n: u64 = w.replays[i].sound[at].to_u64()
+        let end: u64 = at + 1u64 + n
+        if end > w.replays[i].sound.len() { return false }
+        let h: Heard = Heard {
+            speaker: w.replays[i].voice, source: w.replays[i].source, loudness: .Normal, last: end == w.replays[i].sound.len(),
+            seq: (w.replays[i].sent & 0xFFFFu32).to_u16(), pos: w.replays[i].pos, reach: w.replays[i].reach, pitch: w.replays[i].pitch,
+            look: w.replays[i].look,
+        }
+        let len: u64 = write_heard(mut out, h, w.replays[i].sound[at + 1u64..end])
+        for s in seats {
+            if !s.ready || s.id == w.replays[i].except { continue }
+            if w.replays[i].reach == 0u8 || (s.dim == w.replays[i].dim && distance_sq(s.pos, w.replays[i].pos) <= reach * reach) {
+                let _: bool = marrow.Net.send_player(s.id, down, out[0u64..len])
+            }
+        }
+        w.replays[i].at = end
+        w.replays[i].sent += 1u32
+    }
+    true
+}

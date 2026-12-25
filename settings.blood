@@ -44,6 +44,14 @@ pub struct Settings {
     pub walls: bool
     /// Whether to show who is talking.
     pub names: bool
+    /// Whether yelling carries as far as a shout.
+    pub yell: bool
+    /// Whether to hear voices changed by size, potions, water and pumpkins.
+    pub silly: bool
+    /// Whether caves echo.
+    pub echo: bool
+    /// Whether parrots and monsters may repeat the player.
+    pub copy: bool
     /// Whether the microphone is muted.
     pub muted: bool
     /// Whether everyone else is silenced.
@@ -56,7 +64,7 @@ pub struct Settings {
 pub fn Settings.new() -> Settings {
     Settings {
         trigger: .Hold, gate_db: -45.0f32, gain_db: 0.0f32, auto_gain: true, denoise: true, volume: 1.0f32,
-        walls: true, names: true, muted: false, deafened: false,
+        walls: true, names: true, yell: true, silly: true, echo: true, copy: true, muted: false, deafened: false,
         keys: [marrow.KEY_V, marrow.KEY_M, marrow.KEY_N, marrow.KEY_B, marrow.KEY_J],
     }
 }
@@ -108,6 +116,10 @@ pub fn Settings.load() -> Settings needs { marrow.Save } {
     s.volume = get_number("volume", 100.0f32, 0.0f32, 200.0f32) / 100.0f32
     s.walls = get_flag("walls", s.walls)
     s.names = get_flag("names", s.names)
+    s.yell = get_flag("yell", s.yell)
+    s.silly = get_flag("silly", s.silly)
+    s.echo = get_flag("echo", s.echo)
+    s.copy = get_flag("copy", s.copy)
     s.muted = get_flag("muted", s.muted)
     s.deafened = get_flag("deafened", s.deafened)
     for i in 0u64..KEY_COUNT {
@@ -127,6 +139,10 @@ pub fn Settings.store(s: Settings, before: Settings) needs { marrow.Save } {
     if s.volume != before.volume { put_number("volume", s.volume * 100.0f32) }
     if s.walls != before.walls { put_flag("walls", s.walls) }
     if s.names != before.names { put_flag("names", s.names) }
+    if s.yell != before.yell { put_flag("yell", s.yell) }
+    if s.silly != before.silly { put_flag("silly", s.silly) }
+    if s.echo != before.echo { put_flag("echo", s.echo) }
+    if s.copy != before.copy { put_flag("copy", s.copy) }
     if s.muted != before.muted { put_flag("muted", s.muted) }
     if s.deafened != before.deafened { put_flag("deafened", s.deafened) }
     for i in 0u64..KEY_COUNT {
